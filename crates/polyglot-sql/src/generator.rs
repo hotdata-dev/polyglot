@@ -2857,7 +2857,13 @@ impl Generator {
                     Some(DialectType::TSQL) | Some(DialectType::Fabric) => "LEN",
                     _ => "LENGTH",
                 };
-                self.generate_unary_func(name, f)
+                // `original_name` records the ClickHouse CHAR_LENGTH spelling for
+                // consumers of the AST; it does not change the output here.
+                self.write_keyword(name);
+                self.write("(");
+                self.generate_expression(&f.this)?;
+                self.write(")");
+                Ok(())
             }
             Expression::Trim(f) => self.generate_trim(f),
             Expression::LTrim(f) => self.generate_simple_func("LTRIM", &f.this),
