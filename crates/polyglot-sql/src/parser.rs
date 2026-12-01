@@ -38691,7 +38691,19 @@ impl Parser {
                     )))))
                 } else {
                     self.expect(TokenType::RParen)?;
-                    Ok(Some(Expression::Length(Box::new(UnaryFunc::new(this)))))
+                    // ClickHouse: CHAR_LENGTH / CHARACTER_LENGTH count characters while
+                    // LENGTH counts bytes. Record the spelling so a consumer can tell
+                    // them apart. The generator does not use it.
+                    let mut func = UnaryFunc::new(this);
+                    if self.config.dialect == Some(crate::dialects::DialectType::ClickHouse)
+                        && matches!(
+                            name.to_ascii_uppercase().as_str(),
+                            "CHAR_LENGTH" | "CHARACTER_LENGTH"
+                        )
+                    {
+                        func.original_name = Some(name.to_ascii_uppercase());
+                    }
+                    Ok(Some(Expression::Length(Box::new(func))))
                 }
             }
             (crate::function_registry::TypedParseKind::Unary, "LOWER") => {
