@@ -439,15 +439,17 @@ fn duckdb_datafusion_rejects_ambiguous_division_in_both_modes() {
 }
 
 #[test]
-fn duckdb_datafusion_division_rewrites_are_scoped_to_int_div() {
+fn duckdb_datafusion_source_division_is_floating_everywhere() {
+    // DuckDB `/` is floating-point division (`7 / 2` = 3.5) inside and outside
+    // `//`; the Div generated from `//` keeps integer division.
     assert_eq!(
         transpile(
-            "SELECT 7 / 2, (7 / 2) // 2",
+            "SELECT 7 / 2, (7 / 2) // 2, 7 // 2",
             DialectType::DuckDB,
             DialectType::DataFusion
         )
         .unwrap(),
-        ["SELECT 7 / 2, (CAST(7 AS DOUBLE) / 2) / nullif(2, 0)"],
+        ["SELECT CAST(7 AS DOUBLE) / 2, (CAST(7 AS DOUBLE) / 2) / nullif(2, 0), 7 / nullif(2, 0)"],
     );
     // Both divisions retain their original syntax in the source dialect.
     assert_eq!(
