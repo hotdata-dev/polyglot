@@ -95,6 +95,15 @@ fn mod_preserves_unary_and_argument_grouping_through_both_lowering_paths() {
                 ("SELECT MOD(7, 1 << 2)", "SELECT 7 % (1 << 2)"),
                 ("SELECT MOD(7, 8 >> 2)", "SELECT 7 % (8 >> 2)"),
             ] {
+                // DuckDB `/` is floating-point division on DataFusion.
+                let expected = if source == DialectType::DuckDB
+                    && target == DialectType::DataFusion
+                    && expected.contains("80.0 /")
+                {
+                    "SELECT CAST(80.0 AS DOUBLE) / -(7 % 4)"
+                } else {
+                    expected
+                };
                 assert_eq!(
                     transpile(sql, source, target).unwrap(),
                     vec![expected],
