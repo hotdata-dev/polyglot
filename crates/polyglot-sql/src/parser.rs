@@ -1969,11 +1969,7 @@ impl Parser {
             TokenType::LParen => {
                 // Check if this is a parenthesized query (SELECT, WITH, PIVOT, UNPIVOT, FROM, or EXPLAIN inside)
                 // by looking ahead after the opening paren
-                let next_is_explain = self.current + 1 < self.tokens.len()
-                    && self.tokens[self.current + 1].token_type == TokenType::Var
-                    && self.tokens[self.current + 1]
-                        .text(self.source.as_deref().unwrap_or_default())
-                        .eq_ignore_ascii_case("EXPLAIN");
+                let next_is_explain = self.starts_parenthesized_explain(1);
                 if self.check_next(TokenType::Select)
                     || self.check_next(TokenType::With)
                     || self.check_next(TokenType::Pivot)
@@ -2261,11 +2257,7 @@ impl Parser {
     }
 
     fn parse_parenthesized_statement_or_expression(&mut self) -> Result<Expression> {
-        let next_is_explain = self.current + 1 < self.tokens.len()
-            && self.tokens[self.current + 1].token_type == TokenType::Var
-            && self.tokens[self.current + 1]
-                .text(self.source.as_deref().unwrap_or_default())
-                .eq_ignore_ascii_case("EXPLAIN");
+        let next_is_explain = self.starts_parenthesized_explain(1);
 
         if self.check_next(TokenType::Select)
             || self.check_next(TokenType::With)
@@ -3646,6 +3638,8 @@ impl Parser {
 
     /// Parse SELECT expressions
     fn parse_select_expressions(&mut self) -> Result<Vec<Expression>> {
+        use crate::dialects::DialectType;
+
         let capacity_hint = self.estimate_select_expression_capacity();
         let mut expressions = Vec::with_capacity(capacity_hint);
 
@@ -3841,7 +3835,29 @@ impl Parser {
                 // Capture leading comments from the first token before parsing
                 // These are comments on a separate line before the expression
                 let leading_comments = self.current_leading_comments().to_vec();
-                let expr = self.parse_expression()?;
+                let expr = if matches!(
+                    self.config.dialect,
+                    Some(DialectType::TSQL | DialectType::Fabric)
+                ) && self.check_next(TokenType::Eq)
+                    && (self.is_identifier_token()
+                        || self.is_safe_keyword_as_identifier()
+                        || self.check(TokenType::String))
+                    && (matches!(
+                        self.peek().token_type,
+                        TokenType::QuotedIdentifier | TokenType::String
+                    ) || !self.peek_text().starts_with('@'))
+                {
+                    let token = self.advance()?;
+                    let quoted = matches!(
+                        token.token_type,
+                        TokenType::QuotedIdentifier | TokenType::String
+                    );
+                    let alias = Self::identifier_from_token(token, quoted);
+                    self.skip(); // =
+                    Expression::Alias(Box::new(Alias::new(self.parse_expression()?, alias)))
+                } else {
+                    self.parse_expression()?
+                };
 
                 // ClickHouse: COLUMNS(id, value) EXCEPT (id) REPLACE (5 AS id) APPLY func
                 // Also: a.* APPLY(toDate) EXCEPT(i, j) APPLY(any) - qualified star with APPLY
@@ -4920,7 +4936,7 @@ impl Parser {
                 || self.check(TokenType::From)
                 || self.check(TokenType::Merge)
                 || self.check(TokenType::Describe)
-                || (self.check(TokenType::Var) && self.peek_text().eq_ignore_ascii_case("EXPLAIN"))
+                || self.starts_parenthesized_explain(0)
                 || (self.check(TokenType::Var)
                     && self.peek_text().eq_ignore_ascii_case("SUMMARIZE"))
             {
@@ -4999,6 +5015,8 @@ impl Parser {
                     && !self.check(TokenType::Union)
                     && !self.check(TokenType::Intersect)
                     && !self.check(TokenType::Except)
+                    && !self.check(TokenType::Semi)
+                    && !self.check(TokenType::Anti)
                     && !self.check(TokenType::Cross)
                     && !self.check(TokenType::Inner)
                     && !self.check(TokenType::Left)
@@ -5050,25 +5068,18 @@ impl Parser {
                     // Wrap inner in a subquery-like expression and parse set operation
                     let set_result = self.parse_set_operation(inner)?;
                     set_result
-                } else if self.check(TokenType::Cross)
-                    || self.check(TokenType::Outer)
-                    || self.check(TokenType::Inner)
-                    || self.check(TokenType::Left)
-                    || self.check(TokenType::Right)
-                    || self.check(TokenType::Full)
-                    || self.check(TokenType::Join)
-                {
-                    // This is a join: ((SELECT 1) CROSS JOIN (SELECT 2))
-                    let joins = self.parse_joins()?;
-                    let lateral_views = self.parse_lateral_views()?;
-                    Expression::JoinedTable(Box::new(JoinedTable {
-                        left: inner,
-                        joins,
-                        lateral_views,
-                        alias: None,
-                    }))
                 } else {
-                    inner
+                    let joins = self.parse_joins()?;
+                    if joins.is_empty() {
+                        inner
+                    } else {
+                        Expression::JoinedTable(Box::new(JoinedTable {
+                            left: inner,
+                            joins,
+                            lateral_views: self.parse_lateral_views()?,
+                            alias: None,
+                        }))
+                    }
                 };
 
                 // Handle ORDER BY, LIMIT, OFFSET after set operations inside parens
@@ -7464,6 +7475,13 @@ impl Parser {
         }
     }
 
+    fn unpivot_output_identifier(&mut self) -> Result<Identifier> {
+        let quoted = self.check(TokenType::QuotedIdentifier);
+        let mut identifier = self.parse_unquoted_identifier(Self::expect_identifier_or_keyword)?;
+        identifier.quoted = quoted;
+        Ok(identifier)
+    }
+
     /// Parse UNPIVOT clause
     /// UNPIVOT (value_column FOR name_column IN (col1, col2, ...))
     /// UNPIVOT ((col1, col2) FOR name_column IN (col1, col2, ...))
@@ -7486,25 +7504,20 @@ impl Parser {
         let (value_column, value_column_parenthesized, extra_value_columns) =
             if self.match_token(TokenType::LParen) {
                 // Parenthesized value column(s)
-                let col = self.expect_identifier_or_keyword()?;
+                let col = self.unpivot_output_identifier()?;
                 let mut extra_cols = Vec::new();
                 while self.match_token(TokenType::Comma) {
-                    extra_cols
-                        .push(self.parse_unquoted_identifier(Self::expect_identifier_or_keyword)?);
+                    extra_cols.push(self.unpivot_output_identifier()?);
                 }
                 self.expect(TokenType::RParen)?;
-                (Identifier::new(col), true, extra_cols)
+                (col, true, extra_cols)
             } else {
-                (
-                    self.parse_unquoted_identifier(Self::expect_identifier_or_keyword)?,
-                    false,
-                    Vec::new(),
-                )
+                (self.unpivot_output_identifier()?, false, Vec::new())
             };
 
         // FOR name_column
         self.expect(TokenType::For)?;
-        let name_column = self.parse_unquoted_identifier(Self::expect_identifier_or_keyword)?;
+        let name_column = self.unpivot_output_identifier()?;
 
         // IN (columns with optional aliases)
         // Format: col1 [AS alias1], col2 [AS alias2], ...
@@ -12474,8 +12487,20 @@ impl Parser {
         Ok(())
     }
 
+    fn check_compound_operand(&self) -> Result<()> {
+        if self.config.dialect == Some(crate::dialects::DialectType::SQLite)
+            && self.check(TokenType::LParen)
+        {
+            return Err(self.parse_error(
+                "SQLite requires a SELECT or VALUES clause after a compound operator",
+            ));
+        }
+        Ok(())
+    }
+
     /// Parse either a SELECT/VALUES query operand or a parenthesized query operand.
     fn parse_select_or_paren_select(&mut self) -> Result<Expression> {
+        self.check_compound_operand()?;
         self.with_parser_depth(|parser| parser.parse_select_or_paren_select_inner())
     }
 
@@ -12729,7 +12754,14 @@ impl Parser {
             self.match_token(TokenType::Into);
             self.match_token(TokenType::Table);
         } else {
-            self.expect(TokenType::Into)?;
+            if matches!(
+                self.config.dialect,
+                Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+            ) {
+                self.match_token(TokenType::Into);
+            } else {
+                self.expect(TokenType::Into)?;
+            }
             // Optional TABLE keyword after INTO
             self.match_token(TokenType::Table);
         }
@@ -14023,6 +14055,24 @@ impl Parser {
 
         self.parse_tsql_target_hints(&mut table)?;
 
+        // SQL Server allows FROM before the target as well as before the joined sources.
+        if _has_from
+            && tables.is_empty()
+            && matches!(
+                self.config.dialect,
+                Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+            )
+        {
+            if self.match_token(TokenType::Output) {
+                early_output = Some(self.parse_output_clause()?);
+            }
+            if self.match_token(TokenType::From) {
+                tables.push(table);
+                table = self.parse_table_ref()?;
+                self.parse_tsql_target_hints(&mut table)?;
+            }
+        }
+
         // ClickHouse: ON CLUSTER clause
         let on_cluster = self.parse_on_cluster_clause()?;
 
@@ -14960,6 +15010,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 copy_grants: false,
                 using_template: None,
                 rollup: None,
@@ -15073,6 +15125,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 // COPY GRANTS is a Snowflake feature, not applicable to BigQuery
                 copy_grants: false,
                 // USING TEMPLATE is a Snowflake feature, not applicable to BigQuery
@@ -15139,6 +15193,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 copy_grants,
                 using_template,
                 rollup: None,
@@ -15207,13 +15263,9 @@ impl Parser {
                         }
                     }
                     self.expect(TokenType::RParen)?;
-                    let compound_value = if modifier == "COMPOUND" {
-                        Some(Box::new(Expression::Boolean(BooleanLiteral {
-                            value: true,
-                        })))
-                    } else {
-                        None
-                    };
+                    let compound_value = Some(Box::new(Expression::Boolean(BooleanLiteral {
+                        value: modifier == "COMPOUND",
+                    })));
                     redshift_ctas_properties.push(Expression::SortKeyProperty(Box::new(
                         SortKeyProperty {
                             this: Box::new(Expression::Tuple(Box::new(Tuple {
@@ -15354,6 +15406,8 @@ impl Parser {
                     tidb_table_options: Vec::new(),
                     inherits: Vec::new(),
                     on_property: None,
+                    tablespace: None,
+                    textimage_on: None,
                     copy_grants,
                     using_template: None,
                     rollup: None,
@@ -15477,6 +15531,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 copy_grants,
                 using_template: None,
                 rollup: None,
@@ -15548,6 +15604,8 @@ impl Parser {
                     tidb_table_options: Vec::new(),
                     inherits: Vec::new(),
                     on_property: None,
+                    tablespace: None,
+                    textimage_on: None,
                     copy_grants,
                     using_template: None,
                     rollup: None,
@@ -15639,6 +15697,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 copy_grants,
                 using_template: None,
                 rollup: None,
@@ -15690,6 +15750,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 copy_grants,
                 using_template: None,
                 rollup: None,
@@ -15739,6 +15801,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 copy_grants,
                 using_template: None,
                 rollup: None,
@@ -15804,6 +15868,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 copy_grants,
                 using_template: None,
                 rollup: None,
@@ -15864,6 +15930,8 @@ impl Parser {
                     tidb_table_options: Vec::new(),
                     inherits: Vec::new(),
                     on_property: None,
+                    tablespace: None,
+                    textimage_on: None,
                     copy_grants,
                     using_template: None,
                     rollup: None,
@@ -16011,6 +16079,8 @@ impl Parser {
                 tidb_table_options: Vec::new(),
                 inherits: Vec::new(),
                 on_property: None,
+                tablespace: None,
+                textimage_on: None,
                 copy_grants,
                 using_template: None,
                 rollup: None,
@@ -16311,6 +16381,10 @@ impl Parser {
                     (Some(OnCommit::PreserveRows), None)
                 } else if self.match_keywords(&[TokenType::Delete, TokenType::Rows]) {
                     (Some(OnCommit::DeleteRows), None)
+                } else if self.config.dialect == Some(crate::DialectType::PostgreSQL)
+                    && self.match_token(TokenType::Drop)
+                {
+                    (Some(OnCommit::Drop), None)
                 } else {
                     return Err(
                         self.parse_error("Expected PRESERVE ROWS or DELETE ROWS after ON COMMIT")
@@ -16329,6 +16403,16 @@ impl Parser {
             }
         } else {
             (None, None)
+        };
+
+        let textimage_on = if matches!(
+            self.config.dialect,
+            Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+        ) && self.match_identifier("TEXTIMAGE_ON")
+        {
+            Some(self.expect_identifier_or_keyword_with_quoted()?)
+        } else {
+            None
         };
 
         // Parse table properties like DEFAULT COLLATE (BigQuery)
@@ -16393,13 +16477,18 @@ impl Parser {
                 if let Some(distkey) = self.parse_distkey()? {
                     table_properties.push(distkey);
                 }
-            } else if self.match_text_seq(&["COMPOUND", "SORTKEY"]) {
+            } else if self.check_text_seq(&["COMPOUND", "SORTKEY"])
+                || self.check_text_seq(&["INTERLEAVED", "SORTKEY"])
+            {
+                let compound = self.check_identifier("COMPOUND");
+                self.skip();
+                self.skip();
                 // COMPOUND SORTKEY(col1, col2, ...)
                 if let Some(sortkey) = self.parse_sortkey()? {
                     // Set compound flag
                     if let Expression::SortKeyProperty(mut skp) = sortkey {
                         skp.compound = Some(Box::new(Expression::Boolean(BooleanLiteral {
-                            value: true,
+                            value: compound,
                         })));
                         table_properties.push(Expression::SortKeyProperty(skp));
                     }
@@ -16830,6 +16919,18 @@ impl Parser {
             table_properties.push(Expression::Raw(Raw { sql }));
         }
 
+        if self.config.dialect == Some(crate::DialectType::Snowflake)
+            && self.match_token(TokenType::Comment)
+        {
+            self.match_token(TokenType::Eq);
+            let comment = self.expect_string()?;
+            table_properties.push(Expression::SchemaCommentProperty(Box::new(
+                SchemaCommentProperty {
+                    this: Box::new(Expression::Literal(Box::new(Literal::String(comment)))),
+                },
+            )));
+        }
+
         // No-column-defs path: OPTIONS and AS SELECT come after PARTITION BY / CLUSTER BY
         if no_column_defs {
             if matches!(
@@ -17042,6 +17143,13 @@ impl Parser {
         // This is different from the earlier WITH properties parsing.
         // TSQL uses WITH(...) after columns for system versioning.
         let post_table_properties = self.parse_post_table_properties()?;
+        let tablespace = if self.config.dialect == Some(crate::DialectType::PostgreSQL)
+            && self.match_identifier("TABLESPACE")
+        {
+            Some(self.expect_identifier_or_keyword_with_quoted()?)
+        } else {
+            None
+        };
 
         // PostgreSQL: INHERITS (parent1, parent2, ...)
         let inherits = if self.match_identifier("INHERITS") {
@@ -17094,6 +17202,8 @@ impl Parser {
             tidb_table_options,
             inherits,
             on_property,
+            tablespace,
+            textimage_on,
             copy_grants,
             using_template: None,
             rollup,
@@ -17250,6 +17360,8 @@ impl Parser {
             tidb_table_options: Vec::new(),
             inherits: Vec::new(),
             on_property: None,
+            tablespace: None,
+            textimage_on: None,
             copy_grants: false,
             using_template: None,
             rollup: None,
@@ -17996,6 +18108,73 @@ impl Parser {
         Ok(TableConstraint::Like { source, options })
     }
 
+    fn parse_tsql_index_kind(&mut self) -> Option<String> {
+        if !matches!(
+            self.config.dialect,
+            Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+        ) {
+            return None;
+        }
+        let kind = if self.match_identifier("NONCLUSTERED") {
+            "NONCLUSTERED"
+        } else if self.match_identifier("CLUSTERED") {
+            "CLUSTERED"
+        } else if self.match_identifier("HASH") {
+            return Some("HASH".into());
+        } else {
+            return None;
+        };
+        Some(if kind == "NONCLUSTERED" && self.match_identifier("HASH") {
+            "NONCLUSTERED HASH".into()
+        } else {
+            kind.into()
+        })
+    }
+
+    fn parse_tsql_column_option(&mut self) -> Result<Option<ColumnConstraint>> {
+        if !matches!(
+            self.config.dialect,
+            Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+        ) {
+            return Ok(None);
+        }
+        let option = if self.match_identifier("ROWGUIDCOL") {
+            ColumnConstraint::RowGuidCol
+        } else if self.match_token(TokenType::Index) {
+            let name = self.expect_identifier_or_keyword_with_quoted()?;
+            ColumnConstraint::InlineIndex {
+                name,
+                clustered: self.parse_tsql_index_kind(),
+            }
+        } else if self.match_text_seq(&["MASKED", "WITH"]) {
+            self.expect(TokenType::LParen)?;
+            self.expect(TokenType::Function)?;
+            self.expect(TokenType::Eq)?;
+            let function = self.expect_string()?;
+            self.expect(TokenType::RParen)?;
+            ColumnConstraint::MaskedWith { function }
+        } else if self.match_text_seq(&["ENCRYPTED", "WITH"]) {
+            self.expect(TokenType::LParen)?;
+            let mut options = Vec::new();
+            loop {
+                let key = self.expect_identifier_or_keyword_with_quoted()?;
+                self.expect(TokenType::Eq)?;
+                options.push(OptionEntry {
+                    key,
+                    value: self.parse_expression()?,
+                });
+                if !self.match_token(TokenType::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenType::RParen)?;
+            ColumnConstraint::EncryptedWith { options }
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(option))
+    }
+
     /// Parse a single column definition
     fn parse_column_def(&mut self) -> Result<ColumnDef> {
         // Column names can be keywords like 'end', 'truncate', 'view', etc.
@@ -18324,6 +18503,33 @@ impl Parser {
                 // GENERATED [BY DEFAULT [ON NULL] | ALWAYS] AS ...
                 // Could be: AS IDENTITY, AS (expr) STORED|VIRTUAL, AS ROW START|END
                 self.parse_generated_column_constraint(&mut col_def)?;
+            } else if self.config.dialect == Some(crate::DialectType::Snowflake)
+                && (self.match_text_seq(&["WITH", "MASKING", "POLICY"])
+                    || self.match_text_seq(&["MASKING", "POLICY"]))
+            {
+                let policy = Expression::Table(Box::new(self.parse_table_ref()?));
+                let expressions = if self.match_token(TokenType::Using) {
+                    self.expect(TokenType::LParen)?;
+                    let cols = self.parse_expression_list()?;
+                    self.expect(TokenType::RParen)?;
+                    cols
+                } else {
+                    Vec::new()
+                };
+                col_def
+                    .constraint_order
+                    .push(ConstraintType::Stored(col_def.constraints.len()));
+                col_def.constraints.push(ColumnConstraint::MaskingPolicy(
+                    MaskingPolicyColumnConstraint {
+                        this: Box::new(policy),
+                        expressions,
+                    },
+                ));
+            } else if let Some(constraint) = self.parse_tsql_column_option()? {
+                col_def
+                    .constraint_order
+                    .push(ConstraintType::Stored(col_def.constraints.len()));
+                col_def.constraints.push(constraint);
             } else if self.match_token(TokenType::Collate) {
                 // COLLATE collation_name (may be quoted like "de_DE")
                 // Also handle dotted names like pg_catalog."default"
@@ -19223,7 +19429,8 @@ impl Parser {
                 || self.check_identifier("DELAY_KEY_WRITE")
                 || self.check_identifier("COMPRESSION")
                 || self.check_identifier("CONNECTION")
-                || self.check_identifier("TABLESPACE")
+                || (self.config.dialect != Some(crate::DialectType::PostgreSQL)
+                    && self.check_identifier("TABLESPACE"))
                 || self.check_identifier("ENCRYPTION");
 
             if is_known_option {
@@ -19434,6 +19641,18 @@ impl Parser {
                 properties.push(Expression::Var(Box::new(Var {
                     this: format!("COPY {flag}"),
                 })));
+                continue;
+            }
+
+            if self.config.dialect == Some(crate::DialectType::Databricks)
+                && self.match_token(TokenType::Comment)
+            {
+                let comment = self.expect_string()?;
+                properties.push(Expression::SchemaCommentProperty(Box::new(
+                    SchemaCommentProperty {
+                        this: Box::new(Expression::Literal(Box::new(Literal::String(comment)))),
+                    },
+                )));
                 continue;
             }
 
@@ -19992,7 +20211,9 @@ impl Parser {
             // TSQL allows: PRIMARY KEY CLUSTERED (col1, col2)
 
             // Check for TSQL CLUSTERED/NONCLUSTERED modifier
-            let clustered = if self.check_identifier("CLUSTERED") {
+            let clustered = if let Some(kind) = self.parse_tsql_index_kind() {
+                Some(kind)
+            } else if self.check_identifier("CLUSTERED") {
                 self.skip();
                 Some("CLUSTERED".to_string())
             } else if self.check_identifier("NONCLUSTERED") {
@@ -20531,6 +20752,7 @@ impl Parser {
             None
         };
 
+        let clustered = self.parse_tsql_index_kind();
         // Parse columns and functional key parts.
         self.expect(TokenType::LParen)?;
         let key_parts = self.parse_mysql_index_key_parts()?;
@@ -20540,6 +20762,7 @@ impl Parser {
         // Parse optional constraint modifiers (USING after columns, COMMENT, etc.)
         let mut modifiers = self.parse_constraint_modifiers();
 
+        modifiers.clustered = clustered;
         // Set the using value from wherever we found it
         // Both early_using (before name) and late_using (after name, before columns) mean USING is before columns
         if early_using.is_some() {
@@ -21222,8 +21445,33 @@ impl Parser {
         }
 
         // Use parse_statement to handle SELECT, WITH...SELECT, or (SELECT...)
-        let query_parenthesized = self.check(TokenType::LParen);
-        let query = if self.check(TokenType::With) {
+        let mut query_parenthesized = self.check(TokenType::LParen);
+        let query = if query_parenthesized
+            && self.config.dialect == Some(crate::dialects::DialectType::DuckDB)
+        {
+            let query = self.parse_statement()?;
+            match query {
+                // Keep the existing representation for AS (SELECT ...). A
+                // grouped left operand instead belongs to the set operation.
+                Expression::Subquery(s)
+                    if s.order_by.is_none()
+                        && s.limit.is_none()
+                        && s.offset.is_none()
+                        && s.alias.is_none()
+                        && s.trailing_comments.is_empty() =>
+                {
+                    s.this
+                }
+                expr @ (Expression::Subquery(_)
+                | Expression::Union(_)
+                | Expression::Intersect(_)
+                | Expression::Except(_)) => {
+                    query_parenthesized = false;
+                    expr
+                }
+                _ => return Err(self.parse_error("Expected a query as the view body")),
+            }
+        } else if self.check(TokenType::With) {
             self.parse_statement()?
         } else if self.check(TokenType::From) {
             self.parse_from_first_query()?
@@ -22409,6 +22657,21 @@ impl Parser {
 
     /// Parse ALTER TABLE action
     fn parse_alter_action(&mut self) -> Result<AlterTableAction> {
+        if matches!(
+            self.config.dialect,
+            Some(crate::DialectType::TSQL | crate::DialectType::Fabric)
+        ) && (self.check(TokenType::Check) || self.check_identifier("NOCHECK"))
+        {
+            let enabled = self.check(TokenType::Check);
+            self.skip();
+            self.expect(TokenType::Constraint)?;
+            let names = if self.match_token(TokenType::All) {
+                Vec::new()
+            } else {
+                self.parse_identifier_list()?
+            };
+            return Ok(AlterTableAction::CheckConstraints { enabled, names });
+        }
         if matches!(
             self.config.dialect,
             Some(crate::dialects::DialectType::TiDB)
@@ -34975,7 +35238,7 @@ impl Parser {
         }
 
         // Check if this is a subquery (SELECT, WITH, DuckDB FROM-first, or ClickHouse EXPLAIN)
-        let is_explain_subquery = self.check_keyword_text("EXPLAIN");
+        let is_explain_subquery = self.starts_parenthesized_explain(0);
         // ClickHouse: (from, to, ...) -> body is a tuple-lambda with keyword params
         // Detect pattern: (keyword/ident, keyword/ident, ...) ->
         if matches!(
@@ -37158,15 +37421,7 @@ impl Parser {
                     // Parse the argument: can be *, a regex string, or an array of column names
                     let arg = if self.check(TokenType::Star) {
                         self.skip(); // consume *
-                        Expression::Star(Star {
-                            ilike: None,
-                            table: None,
-                            except: None,
-                            replace: None,
-                            rename: None,
-                            trailing_comments: Vec::new(),
-                            span: None,
-                        })
+                        Expression::Star(self.parse_star_modifiers(None)?)
                     } else if let Some(lambda) = self.parse_function_lambda()? {
                         lambda
                     } else {
@@ -40775,12 +41030,56 @@ impl Parser {
         self.parse_generic_function(name, quoted)
     }
 
+    fn oracle_conversion_has_default(&self) -> bool {
+        let mut depth = 0;
+        for token in &self.tokens[self.current..] {
+            match token.token_type {
+                TokenType::Default if depth == 0 => return true,
+                TokenType::Comma | TokenType::RParen if depth == 0 => return false,
+                TokenType::LParen => depth += 1,
+                TokenType::RParen => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn parse_typed_function(
         &mut self,
         name: &str,
         upper_name: &str,
         quoted: bool,
     ) -> Result<Expression> {
+        if !quoted
+            && self.config.dialect == Some(crate::DialectType::Oracle)
+            && matches!(upper_name, "TO_DATE" | "TO_TIMESTAMP" | "TO_TIMESTAMP_TZ")
+            && self.oracle_conversion_has_default()
+        {
+            let input = self.parse_expression()?;
+            self.expect(TokenType::Default)?;
+            let fallback = self.parse_expression()?;
+            if !self.match_text_seq(&["ON", "CONVERSION", "ERROR"]) {
+                return Err(self.parse_error("Expected ON CONVERSION ERROR"));
+            }
+            let format = if self.match_token(TokenType::Comma) {
+                Some(self.parse_expression()?)
+            } else {
+                None
+            };
+            let nlsparam = if self.match_token(TokenType::Comma) {
+                Some(self.parse_expression()?)
+            } else {
+                None
+            };
+            self.expect(TokenType::RParen)?;
+            return Ok(Expression::OracleConversion(Box::new(OracleConversion {
+                name: upper_name.to_string(),
+                input,
+                fallback,
+                format,
+                nlsparam,
+            })));
+        }
         if self.config.dialect == Some(crate::dialects::DialectType::HANA)
             && (quoted || crate::function_registry::hana_uses_source_node(upper_name))
         {
@@ -41751,6 +42050,13 @@ impl Parser {
                 } else {
                     None
                 };
+                let order_by = if self.config.dialect == Some(crate::DialectType::DuckDB)
+                    && self.match_keywords(&[TokenType::Order, TokenType::By])
+                {
+                    Some(self.parse_order_by_list()?)
+                } else {
+                    None
+                };
                 self.expect(TokenType::RParen)?;
                 // WITHIN GROUP (ORDER BY ...) is handled by maybe_parse_over
                 Ok(Expression::ListAgg(Box::new(ListAggFunc {
@@ -41761,7 +42067,7 @@ impl Parser {
                     separator,
                     on_overflow,
                     max_length,
-                    order_by: None,
+                    order_by,
                     distinct,
                     filter: None,
                     inferred_type: None,
@@ -60741,7 +61047,7 @@ impl Parser {
 
         // Try to parse as subquery first
         // ClickHouse and Exasol expose EXPLAIN results as a relation.
-        if self.check_keyword_text("EXPLAIN") {
+        if self.starts_parenthesized_explain(0) {
             let query = self.parse_explain()?;
             self.expect(TokenType::RParen)?;
             return Ok(Some(Expression::Subquery(Box::new(Subquery {
@@ -64362,6 +64668,7 @@ impl Parser {
         let by_name = self.match_token(TokenType::By) && self.match_identifier("NAME");
 
         // Parse the right side (SELECT or subquery)
+        self.check_compound_operand()?;
         let right = if self.check(TokenType::Select) {
             self.parse_select()?
         } else if self.match_token(TokenType::LParen) {

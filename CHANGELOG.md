@@ -4,6 +4,134 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.14.6] - 2026-12-10
+
+### Added
+
+- Rust callers can use `transform_all_pruned` to skip entire subtrees during
+  an expression rewrite, for example to qualify columns outside a subquery.
+  ([#591](https://github.com/tobilg/polyglot/issues/591))
+- Column lineage reports query-level column uses on the root node. OpenLineage
+  records resolved join keys, filters, grouping keys, window inputs, and sort
+  keys as `INDIRECT` dependencies in the facet’s `dataset` field.
+  ([#601](https://github.com/tobilg/polyglot/issues/601))
+
+### Changed
+
+- Release packaging limits compiler memory use on Linux and macOS. Publishing
+  waits for all release builds to pass.
+
+### Fixed
+
+- SQLite-to-DuckDB translation preserves the `value` column of
+  `generate_series`. ClickHouse-to-DuckDB translation preserves the `number`
+  column and end-exclusive bounds of bounded `numbers` table functions.
+  ([#593](https://github.com/tobilg/polyglot/issues/593))
+- SQLite parsing rejects a parenthesized query immediately after `UNION`,
+  `INTERSECT`, or `EXCEPT`, as SQLite requires.
+  ([#594](https://github.com/tobilg/polyglot/issues/594))
+- Snowflake `STRTOK_TO_ARRAY` translated to DuckDB treats each delimiter
+  character as a separator and skips empty tokens.
+  ([#595](https://github.com/tobilg/polyglot/issues/595))
+- DuckDB lineage traces star projections through parenthesized joins and
+  includes columns introduced by a later branch of `UNION ALL BY NAME`.
+  This also applies to stars modified by `EXCLUDE` or `REPLACE`.
+  ([#597](https://github.com/tobilg/polyglot/issues/597))
+- DuckDB parses grouped `SEMI JOIN` and `ANTI JOIN` expressions with an
+  aliased subquery on the left, and view definitions with parenthesized
+  set-operation operands such as `CREATE VIEW v AS (SELECT 1) UNION ALL (SELECT 2)`.
+  ([#598](https://github.com/tobilg/polyglot/issues/598), [#599](https://github.com/tobilg/polyglot/issues/599))
+- DuckDB function arguments accept star modifiers in unpacked column lists,
+  such as `hash(*COLUMNS(* EXCLUDE (a)))`.
+  ([#600](https://github.com/tobilg/polyglot/issues/600))
+- Native query analysis with the Rust `stacker` feature grows the stack during
+  optimizer passes and scope construction for nested set operations on worker threads.
+  ([#602](https://github.com/tobilg/polyglot/issues/602))
+
+## [0.14.5] - 2026-12-07
+
+### Added
+
+- Query analysis reports which columns determine duplicate elimination. For
+  `SELECT DISTINCT a, b` it reports both projections. For `SELECT DISTINCT ON (k)`
+  it reports the key `k`. The TypeScript, Python, and Go SDKs expose the new
+  `distinct` context. Rust callers matching `ColumnUseContext` exhaustively
+  need to handle `Distinct`.
+  ([#583](https://github.com/tobilg/polyglot/issues/583))
+- Redshift query analysis recognizes PartiQL array iteration in `FROM`. In
+  `FROM s.t o, o.items f`, the value of `f` traces to `s.t.items`, including
+  through further iterations over nested arrays.
+  ([#582](https://github.com/tobilg/polyglot/issues/582))
+- Oracle parses and generates `DEFAULT ... ON CONVERSION ERROR` in `TO_DATE`,
+  `TO_TIMESTAMP`, and `TO_TIMESTAMP_TZ`, including calls with a format model
+  and a language parameter.
+  ([#589](https://github.com/tobilg/polyglot/issues/589))
+
+### Fixed
+
+- Temporal casts transpiled to SQLite use its date and time functions,
+  including casts inside window functions. SQLite-to-SQLite queries retain
+  their native cast behavior.
+  ([#571](https://github.com/tobilg/polyglot/pull/571))
+- SQLite output for `DATEDIFF` and `DATE_DIFF` preserves operand order and
+  counts calendar boundaries for supported units. For example, crossing
+  midnight counts as one day. DuckDB positional parameters keep their
+  original bindings.
+  ([#572](https://github.com/tobilg/polyglot/pull/572))
+- Snowflake `UNPIVOT` value columns trace to their inputs through CTEs and
+  derived tables, including when a quoted value name differs from the
+  generated label only by case. BigQuery rejects parameters in these
+  column declarations.
+  ([#584](https://github.com/tobilg/polyglot/pull/584))
+- Query analysis traces columns through unnamed derived tables and positional
+  column aliases. It respects input-column and projection-alias visibility
+  for `DISTINCT` and resolves parenthesized `DISTINCT ON` keys by name or ordinal.
+  ([#586](https://github.com/tobilg/polyglot/pull/586))
+- MySQL `DATE_FORMAT` translates to `TO_CHAR` for PostgreSQL, Redshift, and
+  Materialize. Formats such as `%Y-%m` and `%x-%v` preserve calendar months
+  and ISO weeks, and literal text and apostrophes survive the conversion.
+  ([#592](https://github.com/tobilg/polyglot/pull/592))
+- Transpiling deeply nested CTEs no longer overflows the stack while copying
+  the query for a transformation.
+  ([#554](https://github.com/tobilg/polyglot/issues/554))
+- Spark and Databricks schema validation checks that each `JOIN ... USING`
+  key exists on both sides of the join. ClickHouse schema validation also
+  checks column references in `PREWHERE`.
+  ([#569](https://github.com/tobilg/polyglot/issues/569), [#570](https://github.com/tobilg/polyglot/issues/570))
+- Lineage resolves qualified columns using the dialect’s identifier case rules.
+  Snowflake also distinguishes quoted and unquoted CTE names during
+  qualification, star expansion, and lineage tracing.
+  ([#573](https://github.com/tobilg/polyglot/issues/573), [#576](https://github.com/tobilg/polyglot/issues/576))
+- Tuple `IN` subqueries trace each compared output column. A correlated
+  reference in a scalar subquery’s projection resolves to the nearest
+  enclosing scope that declares its qualifier.
+  ([#574](https://github.com/tobilg/polyglot/issues/574), [#575](https://github.com/tobilg/polyglot/issues/575))
+- T-SQL accepts prefix projection aliases such as `SELECT [total] = a + b`,
+  `INSERT` with omitted `INTO`, joined deletes with `DELETE FROM target FROM ...`,
+  and `ALTER TABLE` statements that enable or disable constraints.
+  ([#577](https://github.com/tobilg/polyglot/issues/577), [#578](https://github.com/tobilg/polyglot/issues/578))
+- SQL Server `CREATE TABLE` preserves inline and table-level indexes, hash
+  index bucket counts, `MASKED WITH`, `ENCRYPTED WITH`, `ROWGUIDCOL`, and
+  `TEXTIMAGE_ON`.
+  ([#579](https://github.com/tobilg/polyglot/issues/579))
+- `CREATE TABLE` accepts Snowflake `CLUSTER BY` followed by `COMMENT` and
+  column masking policies, PostgreSQL `TABLESPACE` and `ON COMMIT DROP`,
+  Redshift `INTERLEAVED SORTKEY`, and Databricks table comments after
+  `PARTITIONED BY` or `TBLPROPERTIES`.
+  ([#580](https://github.com/tobilg/polyglot/issues/580))
+- T-SQL generation doubles embedded quotes in Unicode string literals, so
+  values such as `N'it''s'` round-trip correctly.
+  ([#581](https://github.com/tobilg/polyglot/issues/581))
+- Parenthesized column references such as `(explain + 1)` parse in dialects
+  that allow `explain` as an identifier.
+  ([#588](https://github.com/tobilg/polyglot/issues/588))
+- DuckDB generation preserves the parentheses in one-item `IN` and `NOT IN`
+  lists, keeping `a IN (b)` distinct from DuckDB’s containment test `a IN b`.
+  ([#587](https://github.com/tobilg/polyglot/pull/587))
+- DuckDB parses aggregate-local ordering in `LISTAGG(a, ',' ORDER BY b)`,
+  including when reparsing SQL generated from `STRING_AGG`.
+  ([#590](https://github.com/tobilg/polyglot/issues/590))
+
 ## [0.14.4] - 2026-11-23
 
 ### Added
@@ -2521,7 +2649,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - removed problematic doc-comment patterns that broke generated JSDoc parsing
   - removed `Index.ts` renaming in binding copy flow to avoid case-sensitive import conflicts
 
-[0.14.4]: https://github.com/tobilg/polyglot/compare/v0.14.3...main
+[0.14.6]: https://github.com/tobilg/polyglot/compare/v0.14.5...v0.14.6
+[0.14.5]: https://github.com/tobilg/polyglot/compare/v0.14.4...v0.14.5
+[0.14.4]: https://github.com/tobilg/polyglot/compare/v0.14.3...v0.14.4
 [0.14.3]: https://github.com/tobilg/polyglot/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/tobilg/polyglot/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/tobilg/polyglot/compare/v0.14.0...v0.14.1

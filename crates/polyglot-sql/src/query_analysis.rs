@@ -12,7 +12,9 @@ use crate::lineage::{ScopedLineage, TraceNode};
 use crate::optimizer::annotate_types::annotate_types;
 use crate::optimizer::qualify_schema_aware_expression;
 use crate::schema::{MappingSchema, Schema};
-use crate::scope::{build_scope, Scope, SourceInfo, SourceKind};
+use crate::scope::{
+    build_scope_for_dialect, expression_source_identifier, Scope, SourceInfo, SourceKind,
+};
 use crate::traversal::{
     contains_aggregate, is_aggregate, is_arithmetic, is_comparison, is_logical, ExpressionWalk,
 };
@@ -68,6 +70,9 @@ pub enum ColumnUseContext {
     Join,
     Filter,
     Group,
+    /// A key of `DISTINCT`, which keeps one row for each of its values: each
+    /// expression of `DISTINCT ON`, or else each projection that reads a column.
+    Distinct,
     Having,
     Qualify,
     WindowPartition,
@@ -261,6 +266,10 @@ pub enum ProjectionNullability {
 
 /// Analyze a single SELECT or set-operation query.
 pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAnalysis> {
+    crate::guard::with_optimizer_stack(|| analyze_query_inner(sql, options))
+}
+
+fn analyze_query_inner(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAnalysis> {
     let mut expression = parse_one_with_options(
         sql,
         options.dialect,
@@ -271,6 +280,9 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
     expression = effective_query(expression);
     ensure_query(&expression)?;
     expression = crate::binding::bind_lambdas(expression, options.dialect);
+    // CTE facts report the query as written, before derived tables are named.
+    let cte_facts = top_level_cte_facts(&expression, options.dialect, options.complexity_guard)?;
+    expression = name_derived_tables(expression, options.dialect);
     let original_expression = expression.clone();
 
     // Lineage carries column names across scopes as strings. Fold each input
@@ -280,6 +292,19 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
             match &mut expr {
                 Expression::Column(column) if !column.name.quoted => {
                     column.name.name.make_ascii_uppercase();
+                }
+                // UNPIVOT declares its output columns as identifiers, not columns.
+                Expression::Unpivot(unpivot) => {
+                    let unpivot = unpivot.as_mut();
+                    for name in [&mut unpivot.value_column, &mut unpivot.name_column]
+                        .into_iter()
+                        .chain(&mut unpivot.extra_value_columns)
+                        .chain(&mut unpivot.alias_columns)
+                    {
+                        if !name.quoted {
+                            name.name.make_ascii_uppercase();
+                        }
+                    }
                 }
                 Expression::Select(select) => {
                     for projection in &mut select.expressions {
@@ -311,11 +336,6 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
         .as_ref()
         .map(|schema| analysis_mapping_schema(schema, options.dialect));
     let schema_info = options.schema.as_ref().map(AnalysisSchemaInfo::from_schema);
-    let cte_facts = top_level_cte_facts(
-        &original_expression,
-        options.dialect,
-        options.complexity_guard,
-    )?;
     if let Some(schema) = mapping_schema.as_ref() {
         use crate::optimizer::qualify_columns::QualifyColumnsError;
         expression = match qualify_schema_aware_expression(
@@ -340,9 +360,10 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
         };
     }
 
-    crate::lineage::expand_cte_stars(
+    crate::lineage::expand_cte_stars_for_dialect(
         &mut expression,
         mapping_schema.as_ref().map(|schema| schema as &dyn Schema),
+        Some(options.dialect),
     );
     let star_projections = star_projection_facts(
         &original_expression,
@@ -356,8 +377,9 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
         Some(options.dialect),
     );
 
-    let scope = build_scope(&expression);
-    let original_scope = build_scope(&original_expression);
+    let scope = build_scope_for_dialect(&expression, &HashMap::new(), Some(options.dialect));
+    let original_scope =
+        build_scope_for_dialect(&original_expression, &HashMap::new(), Some(options.dialect));
     let empty_schema = MappingSchema::with_dialect(options.dialect);
     let mut uncertain_columns = HashMap::new();
     column_uses::collect_uncertain_occurrences(
@@ -400,12 +422,59 @@ pub fn analyze_query(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryAna
         column_uses: column_uses::collect(
             &original_scope,
             &scope,
-            mapping_schema.as_ref(),
+            mapping_schema.as_ref().map(|s| s as &dyn Schema),
             options.dialect,
             &uncertain_columns,
             options.complexity_guard,
         ),
     })
+}
+
+pub(crate) fn lineage_column_uses(
+    original: &Expression,
+    prepared: &Scope,
+    schema: Option<&dyn Schema>,
+    dialect: DialectType,
+) -> Vec<ColumnUseFact> {
+    let original = build_scope_for_dialect(original, &HashMap::new(), Some(dialect));
+    let empty = MappingSchema::with_dialect(dialect);
+    let mut uncertain = HashMap::new();
+    column_uses::collect_uncertain_occurrences(&original, schema.unwrap_or(&empty), &mut uncertain);
+    column_uses::collect(&original, prepared, schema, dialect, &uncertain, None)
+}
+
+/// Name each unaliased derived table of a FROM or a JOIN, in any query of the
+/// tree, with names of qualification's form, `_0`, `_1`, ..., skipping the
+/// names in use. The scope registers such a table under the empty name, so
+/// without this the query as written, its qualified form and the lineage
+/// disagree.
+fn name_derived_tables(expression: Expression, dialect: DialectType) -> Expression {
+    use crate::optimizer::normalize_identifiers::get_normalization_strategy;
+    let strategy = get_normalization_strategy(Some(dialect));
+    let next = crate::optimizer::qualify_tables::unused_aliases(&expression, "_", strategy);
+    let next = RefCell::new(next);
+    crate::traversal::transform_all(expression, &|mut expression| {
+        if let Expression::Select(select) = &mut expression {
+            let from = select
+                .from
+                .iter_mut()
+                .flat_map(|from| &mut from.expressions);
+            let joins = select.joins.iter_mut().map(|join| &mut join.this);
+            for mut relation in from.chain(joins) {
+                while let Expression::Paren(paren) = relation {
+                    relation = &mut paren.this;
+                }
+                if let Expression::Subquery(subquery) = relation {
+                    if subquery.alias.is_none() {
+                        subquery.alias = Some(Identifier::new((next.borrow_mut())()));
+                        subquery.alias_explicit_as = true;
+                    }
+                }
+            }
+        }
+        Ok(expression)
+    })
+    .expect("naming derived tables returns no error")
 }
 
 fn analysis_mapping_schema(schema: &ValidationSchema, dialect: DialectType) -> MappingSchema {
@@ -633,7 +702,7 @@ fn star_projection_facts(
     mapping_schema: Option<&MappingSchema>,
     dialect: DialectType,
 ) -> Vec<StarProjectionFact> {
-    let scope = build_scope(resolved);
+    let scope = build_scope_for_dialect(resolved, &HashMap::new(), Some(dialect));
     let ordered_sources = ordered_source_names_for_query(resolved);
 
     select_expressions_for_query(expression)
@@ -846,16 +915,6 @@ fn join_nullable_right(kind: JoinKind) -> bool {
 
 fn expression_source_name(expression: &Expression) -> Option<String> {
     expression_source_identifier(expression).map(|identifier| identifier.name.clone())
-}
-
-fn expression_source_identifier(expression: &Expression) -> Option<&Identifier> {
-    match expression {
-        Expression::Table(table) => Some(table.alias.as_ref().unwrap_or(&table.name)),
-        Expression::Subquery(subquery) => subquery.alias.as_ref(),
-        Expression::Alias(alias) => Some(&alias.alias),
-        Expression::Cte(cte) => Some(&cte.alias),
-        _ => None,
-    }
 }
 
 fn normalize_lookup_name(name: &str) -> String {
@@ -1177,7 +1236,7 @@ fn projection_fact(
             }
             references
         })
-        .unwrap_or_else(|| fallback_column_references(inner, scope));
+        .unwrap_or_else(|| fallback_column_references(inner, scope, dialect));
     if let Some(confidence) = expression_uncertainty(inner, nullability_context.uncertain_columns) {
         for reference in &mut upstream {
             reference.confidence = confidence;
@@ -1409,11 +1468,11 @@ fn transform_function_from_parts(
     literal_args: Vec<String>,
     args: Vec<&Expression>,
     scope: &Scope,
-    _dialect: DialectType,
+    dialect: DialectType,
 ) -> TransformFunctionFact {
     let column_args = dedupe_column_refs(
         args.into_iter()
-            .flat_map(|arg| fallback_column_references(arg, scope))
+            .flat_map(|arg| fallback_column_references(arg, scope, dialect))
             .collect(),
     );
 
@@ -2107,7 +2166,11 @@ fn lineage_node_table(node: &TraceNode) -> Option<String> {
     }
 }
 
-fn fallback_column_references(expression: &Expression, scope: &Scope) -> Vec<ColumnReferenceFact> {
+fn fallback_column_references(
+    expression: &Expression,
+    scope: &Scope,
+    dialect: DialectType,
+) -> Vec<ColumnReferenceFact> {
     let mut refs = Vec::new();
     let source_count = scope.sources.len();
     let single_source = if source_count == 1 {
@@ -2124,7 +2187,8 @@ fn fallback_column_references(expression: &Expression, scope: &Scope) -> Vec<Col
             let source = column
                 .table
                 .as_ref()
-                .and_then(|table| scope.sources.get(&table.name));
+                .and_then(|table| crate::scope::qualified_source_name(scope, table, Some(dialect)))
+                .and_then(|name| scope.sources.get(name));
             let (source_name, source_alias, source_kind, table, confidence) =
                 if let Some(table_identifier) = &column.table {
                     if let Some(source) = source {

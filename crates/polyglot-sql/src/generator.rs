@@ -4491,6 +4491,27 @@ impl Generator {
                 }
                 Ok(())
             }
+            Expression::OracleConversion(call) => {
+                if self.config.dialect.is_some_and(|d| {
+                    d != crate::DialectType::Oracle && d != crate::DialectType::Generic
+                }) {
+                    self.unsupported(
+                        "Oracle DEFAULT ON CONVERSION ERROR has no equivalent target mapping",
+                    )?;
+                }
+                self.write_keyword(&call.name);
+                self.write("(");
+                self.generate_expression(&call.input)?;
+                self.write(" DEFAULT ");
+                self.generate_expression(&call.fallback)?;
+                self.write(" ON CONVERSION ERROR");
+                for arg in call.format.iter().chain(call.nlsparam.iter()) {
+                    self.write(", ");
+                    self.generate_expression(arg)?;
+                }
+                self.write(")");
+                Ok(())
+            }
             Expression::OracleTableProperty(e) => self.generate_oracle_table_property(e),
             Expression::RollupProperty(e) => self.generate_rollup_property(e),
             Expression::UnixToStr(e) => self.generate_unix_to_str(e),
@@ -9844,6 +9865,11 @@ impl Generator {
             self.generate_expression(&on_prop.this)?;
         }
 
+        if let Some(filegroup) = &ct.textimage_on {
+            self.write(" TEXTIMAGE_ON ");
+            self.generate_identifier(filegroup)?;
+        }
+
         // BigQuery: WITH PARTITION COLUMNS (col_name col_type, ...)
         if !ct.with_partition_columns.is_empty() {
             if self.config.pretty {
@@ -9891,7 +9917,12 @@ impl Generator {
 
         // Output SchemaCommentProperty BEFORE WITH properties (Presto/Hive/Spark style)
         // For ClickHouse, SchemaCommentProperty goes after AS SELECT, handled later
-        if !is_clickhouse {
+        let early_comment = !is_clickhouse
+            && !matches!(
+                self.config.dialect,
+                Some(crate::DialectType::Snowflake | crate::DialectType::Databricks)
+            );
+        if early_comment {
             for prop in &ct.properties {
                 if let Expression::SchemaCommentProperty(_) = prop {
                     if self.config.pretty {
@@ -9973,7 +10004,7 @@ impl Generator {
         // Table properties like DEFAULT COLLATE (BigQuery), OPTIONS (...), TBLPROPERTIES (...), or PROPERTIES (...)
         for prop in pre_as_properties {
             // SchemaCommentProperty was already output before WITH properties (except for ClickHouse)
-            if !is_clickhouse && matches!(prop, Expression::SchemaCommentProperty(_)) {
+            if early_comment && matches!(prop, Expression::SchemaCommentProperty(_)) {
                 continue;
             }
             if self.config.pretty {
@@ -10217,6 +10248,7 @@ impl Generator {
                 match on_commit {
                     OnCommit::PreserveRows => self.write_keyword("PRESERVE ROWS"),
                     OnCommit::DeleteRows => self.write_keyword("DELETE ROWS"),
+                    OnCommit::Drop => self.write_keyword("DROP"),
                 }
             }
 
@@ -10240,7 +10272,13 @@ impl Generator {
             match on_commit {
                 OnCommit::PreserveRows => self.write_keyword("PRESERVE ROWS"),
                 OnCommit::DeleteRows => self.write_keyword("DELETE ROWS"),
+                OnCommit::Drop => self.write_keyword("DROP"),
             }
+        }
+
+        if let Some(tablespace) = &ct.tablespace {
+            self.write(" TABLESPACE ");
+            self.generate_identifier(tablespace)?;
         }
 
         // Restore Athena Hive context
@@ -10772,6 +10810,12 @@ impl Generator {
                             generated_idx += 1;
                         }
                     }
+                    ConstraintType::Stored(index) => {
+                        if let Some(constraint) = col.constraints.get(*index) {
+                            self.write_space();
+                            self.generate_column_constraint(constraint)?;
+                        }
+                    }
                     ConstraintType::Collate => {
                         // Find next Collate constraint
                         while collate_idx < col.constraints.len() {
@@ -11080,6 +11124,14 @@ impl Generator {
                         self.write_keyword("PATH");
                         self.write_space();
                         self.generate_expression(path_expr)?;
+                    }
+                    ColumnConstraint::RowGuidCol
+                    | ColumnConstraint::InlineIndex { .. }
+                    | ColumnConstraint::MaskingPolicy(_)
+                    | ColumnConstraint::MaskedWith { .. }
+                    | ColumnConstraint::EncryptedWith { .. } => {
+                        self.write_space();
+                        self.generate_column_constraint(constraint)?;
                     }
                     _ => {} // Other constraints handled above
                 }
@@ -11513,6 +11565,11 @@ impl Generator {
                     if let Some(ref n) = name {
                         self.write_space();
                         self.generate_identifier(n)?;
+                    }
+
+                    if let Some(kind) = &modifiers.clustered {
+                        self.write_space();
+                        self.write_keyword(kind);
                     }
 
                     // Output USING after name but before columns if using_before_columns and there's a name
@@ -12342,6 +12399,24 @@ impl Generator {
                 }
             }
             AlterTableAction::Force => self.write_keyword("FORCE"),
+            AlterTableAction::CheckConstraints { enabled, names } => {
+                self.write_keyword(if *enabled {
+                    "CHECK CONSTRAINT"
+                } else {
+                    "NOCHECK CONSTRAINT"
+                });
+                self.write_space();
+                if names.is_empty() {
+                    self.write_keyword("ALL");
+                } else {
+                    for (i, name) in names.iter().enumerate() {
+                        if i > 0 {
+                            self.write(", ");
+                        }
+                        self.generate_identifier(name)?;
+                    }
+                }
+            }
             AlterTableAction::DropCheck { name } => {
                 self.write_keyword("DROP CHECK ");
                 self.generate_identifier(name)?;
@@ -17009,12 +17084,9 @@ impl Generator {
                         | None
                 );
                 if keep_n_prefix {
-                    self.write("N'");
-                } else {
-                    self.write("'");
+                    self.write("N");
                 }
-                self.write(s);
-                self.write("'");
+                self.generate_string_literal(s)?;
             }
             Literal::Date(d) => {
                 self.generate_date_literal(d)?;
@@ -17734,7 +17806,9 @@ impl Generator {
                 self.write("'");
             }
             // Redshift: Uses backslash escaping for single quotes
-            Some(DialectType::Redshift) => {
+            Some(DialectType::Redshift)
+                if self.config.source_dialect != Some(DialectType::MySQL) =>
+            {
                 self.write("'");
                 for c in s.chars() {
                     match c {
@@ -17744,8 +17818,8 @@ impl Generator {
                 }
                 self.write("'");
             }
-            // Oracle: Uses standard double single-quote escaping
-            Some(DialectType::Oracle) => {
+            // Standard quote doubling also round-trips through the Redshift tokenizer.
+            Some(DialectType::Oracle | DialectType::Redshift) => {
                 self.write("'");
                 for ch in s.chars() {
                     if ch == '\'' {
@@ -19478,7 +19552,58 @@ impl Generator {
         result
     }
 
+    fn generate_sqlite_temporal_cast(&mut self, cast: &Cast) -> Result<bool> {
+        if self.config.dialect != Some(DialectType::SQLite)
+            || !self
+                .config
+                .source_dialect
+                .is_some_and(|s| s != DialectType::SQLite)
+        {
+            return Ok(false);
+        }
+        let (function, precise) = match &cast.to {
+            DataType::Date => ("DATE", false),
+            DataType::Time {
+                precision,
+                timezone,
+            } => ("TIME", *timezone || precision.is_some_and(|p| p > 0)),
+            DataType::Timestamp {
+                precision,
+                timezone,
+            } => ("DATETIME", *timezone || precision.is_some_and(|p| p > 0)),
+            DataType::Custom { name } if name == "TIMESTAMPNTZ" => ("DATETIME", false),
+            _ => return Ok(false),
+        };
+        let fractional_or_offset = matches!(&cast.this, Expression::Literal(l) if matches!(l.as_ref(),
+            Literal::String(s) | Literal::Timestamp(s) | Literal::Time(s) if s.contains('.') || s.get(10..).is_some_and(|time| time.contains(['+', '-']))));
+        if cast.format.is_some()
+            || cast.default.is_some()
+            || precise
+            || (function != "DATE" && fractional_or_offset)
+        {
+            self.unsupported("SQLite date functions cannot preserve this cast's format, default, precision or timezone")?;
+        }
+        self.write(function);
+        self.write("(");
+        self.generate_expression(&cast.this)?;
+        if function == "DATETIME"
+            && self.config.source_dialect == Some(DialectType::Snowflake)
+            && matches!(&cast.this, Expression::Literal(l) if matches!(l.as_ref(), Literal::Number(_)))
+        {
+            self.write(", 'unixepoch'");
+        }
+        self.write(")");
+        for comment in &cast.trailing_comments {
+            self.write_space();
+            self.write_formatted_comment(comment);
+        }
+        Ok(true)
+    }
+
     fn generate_cast(&mut self, cast: &Cast) -> Result<()> {
+        if self.generate_sqlite_temporal_cast(cast)? {
+            return Ok(());
+        }
         if self.config.dialect == Some(DialectType::ClickHouse)
             && self
                 .config
@@ -26565,6 +26690,9 @@ impl Generator {
     // Type conversion generators
 
     fn generate_try_cast(&mut self, cast: &Cast) -> Result<()> {
+        if self.generate_sqlite_temporal_cast(cast)? {
+            return Ok(());
+        }
         self.validate_cast_to_hana(cast)?;
         if self.config.dialect == Some(DialectType::Vertica) {
             return Err(crate::error::Error::unsupported(
@@ -26633,6 +26761,9 @@ impl Generator {
     }
 
     fn generate_safe_cast(&mut self, cast: &Cast) -> Result<()> {
+        if self.generate_sqlite_temporal_cast(cast)? {
+            return Ok(());
+        }
         self.validate_cast_to_hana(cast)?;
         if self.config.dialect == Some(DialectType::Vertica) {
             return Err(crate::error::Error::unsupported(
@@ -27641,13 +27772,9 @@ impl Generator {
                 self.write(")");
             }
         } else {
-            // DuckDB: IN without parentheses for single expression that is NOT a literal
+            // DuckDB: IN without parentheses only when the source had none
             // (array/list membership like 'red' IN tbl.flags)
             // ClickHouse: IN without parentheses for single non-array expressions
-            let is_duckdb = matches!(
-                self.config.dialect,
-                Some(crate::dialects::DialectType::DuckDB)
-            );
             let is_clickhouse = matches!(
                 self.config.dialect,
                 Some(crate::dialects::DialectType::ClickHouse)
@@ -27673,14 +27800,10 @@ impl Generator {
                     self.write(")");
                 }
             } else {
-                let is_bare_ref = single_expr
-                    && matches!(
-                        &in_expr.expressions[0],
-                        Expression::Column(_) | Expression::Identifier(_) | Expression::Dot(_)
-                    );
-                if (is_duckdb && is_bare_ref) || (in_expr.is_field && single_expr) {
+                // A one-item list written with parentheses keeps them: DuckDB reads
+                // `x IN col` as list/string containment, not as `x IN (col)`.
+                if in_expr.is_field && single_expr {
                     // Bare field reference (no parens in source): IN identifier
-                    // Also DuckDB: IN without parentheses for array/list membership
                     self.write_space();
                     self.generate_expression(&in_expr.expressions[0])?;
                 } else {
@@ -33133,6 +33256,38 @@ impl Generator {
     fn generate_column_constraint(&mut self, e: &ColumnConstraint) -> Result<()> {
         // ColumnConstraint is an enum
         match e {
+            ColumnConstraint::MaskingPolicy(policy) => {
+                self.generate_masking_policy_column_constraint(policy)?
+            }
+            ColumnConstraint::RowGuidCol => self.write_keyword("ROWGUIDCOL"),
+            ColumnConstraint::InlineIndex { name, clustered } => {
+                self.write_keyword("INDEX");
+                self.write_space();
+                self.generate_identifier(name)?;
+                if let Some(kind) = clustered {
+                    self.write_space();
+                    self.write_keyword(kind);
+                }
+            }
+            ColumnConstraint::MaskedWith { function } => {
+                self.write_keyword("MASKED WITH");
+                self.write(" (FUNCTION = ");
+                self.generate_string_literal(function)?;
+                self.write(")");
+            }
+            ColumnConstraint::EncryptedWith { options } => {
+                self.write_keyword("ENCRYPTED WITH");
+                self.write(" (");
+                for (i, option) in options.iter().enumerate() {
+                    if i > 0 {
+                        self.write(", ");
+                    }
+                    self.generate_identifier(&option.key)?;
+                    self.write(" = ");
+                    self.generate_expression(&option.value)?;
+                }
+                self.write(")");
+            }
             ColumnConstraint::NotNull => {
                 self.write_keyword("NOT NULL");
             }
@@ -41216,7 +41371,11 @@ impl Generator {
     fn generate_schema_comment_property(&mut self, e: &SchemaCommentProperty) -> Result<()> {
         // COMMENT this
         self.write_keyword("COMMENT");
-        self.write_space();
+        if self.config.dialect == Some(crate::DialectType::Snowflake) {
+            self.write("=");
+        } else {
+            self.write_space();
+        }
         self.generate_expression(&e.this)?;
         Ok(())
     }
@@ -41611,8 +41770,12 @@ impl Generator {
 
     fn generate_sort_key_property(&mut self, e: &SortKeyProperty) -> Result<()> {
         // [COMPOUND] SORTKEY(col1, col2, ...) - no space before paren
-        if e.compound.is_some() {
-            self.write_keyword("COMPOUND");
+        if let Some(modifier) = e.compound.as_deref() {
+            self.write_keyword(if matches!(modifier, Expression::Boolean(b) if !b.value) {
+                "INTERLEAVED"
+            } else {
+                "COMPOUND"
+            });
             self.write_space();
         }
         self.write_keyword("SORTKEY");

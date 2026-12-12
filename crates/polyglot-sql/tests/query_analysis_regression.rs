@@ -497,6 +497,58 @@ fn snowflake_analysis_preserves_distinct_column_identifiers() {
 }
 
 #[test]
+fn snowflake_unpivot_outputs_trace_through_ctes_and_subqueries() {
+    // UNPIVOT names its outputs with identifiers, which fold like columns.
+    let schema = serde_json::from_value(serde_json::json!({"tables":[{"name":"t","columns":[
+        {"name":"a","type":"INT"},{"name":"b","type":"INT"}]}]}))
+    .unwrap();
+    for schema in [Some(schema), None] {
+        for (sql, name, upstream) in [
+            (
+                "WITH u AS (SELECT * FROM t UNPIVOT (val FOR k IN (a, b))) SELECT val FROM u",
+                "VAL",
+                vec!["A", "B"],
+            ),
+            (
+                "SELECT val FROM (SELECT * FROM t UNPIVOT (val FOR k IN (a, b))) s",
+                "VAL",
+                vec!["A", "B"],
+            ),
+            (
+                "WITH u AS (SELECT * FROM t UNPIVOT (val FOR k IN (a, b))) SELECT k FROM u",
+                "K",
+                vec![],
+            ),
+            (
+                r#"WITH u AS (SELECT * FROM t UNPIVOT ("val" FOR "k" IN (a, b))) SELECT "val" FROM u"#,
+                "val",
+                vec!["A", "B"],
+            ),
+        ] {
+            let analysis = analyze_query(
+                sql,
+                AnalyzeQueryOptions {
+                    dialect: DialectType::Snowflake,
+                    schema: schema.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let projection = &analysis.projections[0];
+            assert_eq!(projection.name.as_deref(), Some(name), "{sql}");
+            let mut columns: Vec<_> = projection
+                .upstream
+                .iter()
+                .map(|r| (r.table.as_deref(), r.column.as_str()))
+                .collect();
+            columns.sort_unstable();
+            let expected: Vec<_> = upstream.into_iter().map(|c| (Some("t"), c)).collect();
+            assert_eq!(columns, expected, "{sql} schema={}", schema.is_some());
+        }
+    }
+}
+
+#[test]
 fn pivot_reports_implicit_group_keys() {
     use polyglot_sql::ColumnUseContext;
     let schema: polyglot_sql::ValidationSchema = serde_json::from_value(serde_json::json!({"tables": [
@@ -858,4 +910,173 @@ fn shared_cte_traces_preserve_function_order() {
     let upstream = &analysis.projections[0].upstream;
     assert_eq!(upstream.len(), 1);
     assert_eq!(upstream[0].path_functions, ["UPPER", "LOWER"]);
+}
+
+#[test]
+fn lineage_matches_qualified_aliases_using_dialect_identifier_rules() {
+    let schema = serde_json::from_value(serde_json::json!({"tables": [
+        {"schema": "s", "name": "t", "columns": [{"name": "a", "type": "INT"}]}
+    ]}))
+    .unwrap();
+    for (dialect, qualifier, alias, resolved) in [
+        (DialectType::Snowflake, "o", "O", true),
+        (DialectType::DuckDB, "o", "O", true),
+        (DialectType::PostgreSQL, "o", "O", true),
+        (DialectType::Redshift, r#""X""#, "x", true),
+        (DialectType::Snowflake, r#""o""#, "O", false),
+        (DialectType::PostgreSQL, r#""O""#, "o", false),
+    ] {
+        for catalog in [None, Some(&schema)] {
+            let sql = format!("SELECT {qualifier}.a FROM s.t AS {alias}");
+            let analysis = analyze_query(
+                &sql,
+                AnalyzeQueryOptions {
+                    dialect,
+                    schema: catalog.cloned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let refs = &analysis.projections[0].upstream;
+            assert_eq!(refs.len(), 1, "{dialect:?}: {sql}");
+            assert_eq!(
+                refs[0].source_name.as_deref() == Some("s.t"),
+                resolved,
+                "{dialect:?}: {sql} {refs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_subquery_projection_uses_nearest_qualifier_binding() {
+    let schema: polyglot_sql::ValidationSchema = serde_json::from_value(serde_json::json!({"tables": [
+        {"schema": "s", "name": "t", "columns": [{"name": "b", "type": "INT"}, {"name": "k", "type": "INT"}]},
+        {"schema": "s", "name": "u", "columns": [{"name": "x", "type": "INT"}, {"name": "k", "type": "INT"}]}
+    ]})).unwrap();
+    for (inner, expected) in [
+        (
+            "SELECT t.b + MAX(u.x) FROM s.u u WHERE u.k = t.k",
+            vec![("s.t", "B"), ("s.u", "X")],
+        ),
+        ("SELECT MAX(t.x) FROM s.u t", vec![("s.u", "X")]),
+    ] {
+        let sql = format!("SELECT ({inner}) AS m FROM s.t t");
+        let analysis = analyze_query(
+            &sql,
+            AnalyzeQueryOptions {
+                dialect: DialectType::Snowflake,
+                schema: Some(schema.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut sources: Vec<_> = analysis.projections[0]
+            .upstream
+            .iter()
+            .map(|reference| {
+                (
+                    reference.table.as_deref().unwrap_or(""),
+                    reference.column.as_str(),
+                )
+            })
+            .collect();
+        sources.sort();
+        assert_eq!(sources, expected, "{sql}");
+    }
+}
+
+#[test]
+fn snowflake_cte_binding_respects_quoted_relation_case() {
+    let schema: polyglot_sql::ValidationSchema =
+        serde_json::from_value(serde_json::json!({"tables": [
+            {"schema": "s", "name": "t", "columns": [{"name": "a", "type": "INT"}]},
+            {"name": "\"c\"", "columns": [{"name": "z", "type": "INT"}]}
+        ]}))
+        .unwrap();
+    for catalog in [Some(&schema), None] {
+        for (name, reads_cte) in [("c", true), (r#""C""#, true), (r#""c""#, false)] {
+            let sql = format!("WITH c AS (SELECT a FROM s.t) SELECT a FROM {name}");
+            let analysis = analyze_query(
+                &sql,
+                AnalyzeQueryOptions {
+                    dialect: DialectType::Snowflake,
+                    schema: catalog.cloned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let refs = &analysis.projections[0].upstream;
+            assert_eq!(refs.len(), 1);
+            assert_eq!(
+                refs[0].table.as_deref() == Some("s.t"),
+                reads_cte,
+                "{sql}: {refs:?}"
+            );
+            assert_eq!(refs[0].source_kind, polyglot_sql::scope::SourceKind::Table);
+        }
+    }
+    let sql = r#"WITH c AS (SELECT a FROM s.t), "c" AS (SELECT z FROM s.u) SELECT z FROM "c""#;
+    let analysis = analyze_query(
+        sql,
+        AnalyzeQueryOptions {
+            dialect: DialectType::Snowflake,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        analysis.projections[0].upstream[0].table.as_deref(),
+        Some("s.u")
+    );
+}
+
+#[test]
+fn parenthesized_join_star_lineage_through_by_name_ctes() {
+    let schema = serde_json::from_value(serde_json::json!({"tables": [
+        {"schema":"s","name":"o","columns":[{"name":"id","type":"INT"},{"name":"y","type":"INT"}]},
+        {"schema":"s","name":"p","columns":[{"name":"id","type":"INT"},{"name":"y","type":"INT"},{"name":"z","type":"INT"}]},
+        {"schema":"s","name":"c","columns":[{"name":"id","type":"INT"},{"name":"fix","type":"INT"}]}
+    ]})).unwrap();
+    let options = AnalyzeQueryOptions {
+        dialect: DialectType::DuckDB,
+        schema: Some(schema),
+        ..Default::default()
+    };
+    for (sql, expected) in [
+        ("WITH raw AS ((SELECT 'a' AS src, * FROM s.o) UNION ALL BY NAME (SELECT 'b' AS src, c.fix AS extra, f.* EXCLUDE (z) FROM (s.p AS f LEFT JOIN s.c AS c ON c.id = f.id))) SELECT r.y, r.id FROM raw AS r",
+         vec![vec!["s.o.y", "s.p.y"], vec!["s.o.id", "s.p.id"]]),
+        ("WITH a AS ((SELECT *, 1 AS k FROM s.o) UNION ALL BY NAME (SELECT *, 2 AS k FROM s.p)), b AS (SELECT a.* REPLACE (COALESCE(c.fix, a.y) AS y), 1 AS extra FROM (a LEFT JOIN s.c AS c ON c.id = a.id) WHERE a.k > 0) SELECT b.id, b.z, b.y FROM b",
+         vec![vec!["s.o.id","s.p.id"], vec!["s.p.z"], vec!["s.c.fix","s.o.y","s.p.y"]]),
+    ] {
+        let analysis = analyze_query(sql, options.clone()).unwrap();
+        let actual: Vec<Vec<_>> = analysis.projections.iter().map(|p| {
+            let mut columns: Vec<_> = p.upstream.iter().map(|r| format!("{}.{}", r.table.as_deref().unwrap_or("?"), r.column)).collect();
+            columns.sort();
+            columns
+        }).collect();
+        assert_eq!(actual, expected, "{sql}");
+    }
+}
+
+#[test]
+#[cfg(feature = "stacker")]
+fn worker_thread_can_analyze_set_operation() {
+    let projections = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let analysis = analyze_query(
+                "SELECT x FROM a UNION ALL SELECT x FROM b",
+                AnalyzeQueryOptions {
+                    dialect: DialectType::DuckDB,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            analysis.projections.len()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(projections, 1);
 }
