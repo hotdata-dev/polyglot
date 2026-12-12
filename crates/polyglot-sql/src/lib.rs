@@ -231,6 +231,7 @@ pub use traversal::{
     is_with,
     transform,
     transform_all,
+    transform_all_pruned,
     transform_map,
     BfsIter,
     DfsIter,

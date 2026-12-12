@@ -2,7 +2,7 @@ package polyglot
 
 import "encoding/json"
 
-const sdkVersion = "0.14.4"
+const sdkVersion = "0.14.6"
 
 func Version() string {
 	return sdkVersion
@@ -201,6 +201,7 @@ func (schema ValidationSchema) MarshalJSON() ([]byte, error) {
 }
 
 type LineageNode struct {
+	ColumnUses        []ColumnUseFact `json:"column_uses,omitempty"`
 	Name              string          `json:"name"`
 	Expression        json.RawMessage `json:"expression"`
 	Source            json.RawMessage `json:"source"`
@@ -278,6 +279,7 @@ type ColumnUseContext string
 const (
 	ColumnUseJoin               ColumnUseContext = "join"
 	ColumnUseFilter             ColumnUseContext = "filter"
+	ColumnUseDistinct           ColumnUseContext = "distinct"
 	ColumnUseGroup              ColumnUseContext = "group"
 	ColumnUseHaving             ColumnUseContext = "having"
 	ColumnUseQualify            ColumnUseContext = "qualify"
@@ -453,6 +455,7 @@ type OpenLineageColumnLineageField struct {
 }
 
 type OpenLineageColumnLineageFacet struct {
+	Dataset   []OpenLineageInputField                  `json:"dataset,omitempty"`
 	Producer  string                                   `json:"_producer"`
 	SchemaURL string                                   `json:"_schemaURL"`
 	Fields    map[string]OpenLineageColumnLineageField `json:"fields"`

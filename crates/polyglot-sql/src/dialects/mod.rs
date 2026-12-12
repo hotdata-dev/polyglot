@@ -928,6 +928,7 @@ where
             Expression::Subquery(subquery) => subquery.order_by.is_none(),
             Expression::Vertica(_)
             | Expression::AtTimeZone(_)
+            | Expression::OracleConversion(_)
             | Expression::OracleTableProperty(_)
             | Expression::AggregateKeyProperty(_)
             | Expression::Version(_)
@@ -1191,6 +1192,72 @@ where
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(order)
+}
+
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+// A failed transform inside a CTE must leave its original body intact. Copy
+// and discard that backup iteratively: derived Clone and Drop recurse through
+// the entire nested query without passing through transform_recursive.
+fn transform_cte_bodies<F>(with: &mut With, transform_fn: &F)
+where
+    F: Fn(Expression) -> Result<Expression>,
+{
+    use crate::ast_children::for_each_child_mut;
+
+    enum Task {
+        Visit(Expression),
+        Restore(Expression),
+    }
+
+    for cte in &mut with.ctes {
+        let body = std::mem::replace(&mut cte.this, Expression::null());
+        let mut tasks = vec![Task::Visit(body)];
+        let mut originals = Vec::new();
+        let mut copies = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(mut node) => {
+                    let start = tasks.len();
+                    for_each_child_mut(&mut node, |child| {
+                        tasks.push(Task::Visit(std::mem::replace(child, Expression::null())));
+                    });
+                    // Visit children in reverse so restoration pops in field order.
+                    tasks.push(Task::Restore(node));
+                    tasks[start..].rotate_right(1);
+                }
+                Task::Restore(mut node) => {
+                    let mut copy = node.clone();
+                    for_each_child_mut(&mut node, |child| {
+                        *child = originals.pop().expect("completed original child");
+                    });
+                    for_each_child_mut(&mut copy, |child| {
+                        *child = copies.pop().expect("completed backup child");
+                    });
+                    originals.push(node);
+                    copies.push(copy);
+                }
+            }
+        }
+        let original = originals.pop().expect("completed CTE body");
+        let backup = copies.pop().expect("completed CTE backup");
+        match transform_recursive(original, transform_fn) {
+            Ok(transformed) => {
+                cte.this = transformed;
+                let mut pending = vec![backup];
+                while let Some(mut node) = pending.pop() {
+                    for_each_child_mut(&mut node, |child| {
+                        pending.push(std::mem::replace(child, Expression::null()));
+                    });
+                }
+            }
+            Err(_) => cte.this = backup,
+        }
+    }
 }
 
 #[cfg(any(

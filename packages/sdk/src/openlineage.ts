@@ -45,8 +45,17 @@ export interface OpenLineageWarning {
 }
 
 export interface OpenLineageTransformation {
-  type: 'DIRECT' | string;
-  subtype: 'IDENTITY' | 'TRANSFORMATION' | 'AGGREGATION' | string;
+  type: 'DIRECT' | 'INDIRECT' | string;
+  subtype:
+    | 'IDENTITY'
+    | 'TRANSFORMATION'
+    | 'AGGREGATION'
+    | 'JOIN'
+    | 'FILTER'
+    | 'GROUP_BY'
+    | 'WINDOW'
+    | 'SORT'
+    | string;
   description?: string;
   masking?: boolean;
 }
@@ -66,6 +75,7 @@ export interface OpenLineageColumnLineageFacet {
   _producer: string;
   _schemaURL: string;
   fields: Record<string, OpenLineageColumnLineageField>;
+  dataset?: OpenLineageInputField[];
 }
 
 export interface OpenLineageDataset {
