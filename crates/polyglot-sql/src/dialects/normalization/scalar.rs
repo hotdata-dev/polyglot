@@ -7670,6 +7670,19 @@ pub(super) fn rewrite(
                                     inferred_type: None,
                                 })));
                             }
+                            // Snowflake ARRAY_CONTAINS(value, array) -> the (array, value)
+                            // order other dialects use. A first argument that is an array
+                            // literal is not valid Snowflake; leave such calls alone.
+                            if matches!(source, DialectType::Snowflake)
+                                && !matches!(target, DialectType::Snowflake)
+                                && f.name.eq_ignore_ascii_case("ARRAY_CONTAINS")
+                                && !is_array_literal(&f.args[0])
+                            {
+                                let mut args = f.args;
+                                let array = args.pop().unwrap();
+                                let value = strip_variant(args.pop().unwrap(), &array);
+                                return Ok(snowflake_array_contains(array, value, target));
+                            }
                             match target {
                                 DialectType::PostgreSQL | DialectType::Redshift => {
                                     // CASE WHEN needle IS NULL THEN NULL ELSE COALESCE(needle = ANY(arr), FALSE) END
@@ -18616,4 +18629,197 @@ fn sqlite_date_difference(unit: &str, start: Expression, end: Expression) -> Res
         index(end)?,
         index(start)?,
     )))))
+}
+
+fn unwrap_parens(mut expr: &Expression) -> &Expression {
+    while let Expression::Paren(p) = expr {
+        expr = &p.this;
+    }
+    expr
+}
+
+fn is_array_literal(expr: &Expression) -> bool {
+    match unwrap_parens(expr) {
+        Expression::Array(_) | Expression::ArrayFunc(_) => true,
+        Expression::Function(f) => {
+            f.name.eq_ignore_ascii_case("ARRAY_CONSTRUCT") || f.name.eq_ignore_ascii_case("ARRAY")
+        }
+        _ => false,
+    }
+}
+
+/// Exact kind of a literal (or a negated number literal). Decimal, float and exponent numbers have no kind:
+/// targets may compare them with integers after a lossy conversion.
+#[derive(Clone, Copy, PartialEq)]
+enum LiteralKind {
+    Integer,
+    String,
+    Boolean,
+}
+
+fn literal_kind(expr: &Expression) -> Option<LiteralKind> {
+    match expr {
+        Expression::Literal(lit) => match lit.as_ref() {
+            Literal::Number(n) if n.parse::<i64>().is_ok() => Some(LiteralKind::Integer),
+            Literal::String(_) => Some(LiteralKind::String),
+            _ => None,
+        },
+        Expression::Boolean(_) => Some(LiteralKind::Boolean),
+        Expression::Neg(u) => match &u.this {
+            Expression::Literal(lit) => match lit.as_ref() {
+                Literal::Number(n) if format!("-{n}").parse::<i64>().is_ok() => {
+                    Some(LiteralKind::Integer)
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        Expression::Paren(p) => literal_kind(&p.this),
+        _ => None,
+    }
+}
+
+/// Remove the VARIANT wrapper Snowflake needs on an ARRAY_CONTAINS value
+/// (`x::VARIANT`, `TRY_CAST(x AS VARIANT)`, `TO_VARIANT(x)`), looking through
+/// parentheses, negation and other casts (`-1::VARIANT`, `x::VARIANT::INT`).
+///
+/// Snowflake compares VARIANT values with their types, so `1::VARIANT` does not
+/// match `'1'`. Without VARIANT the target may coerce and match, so the cast is
+/// removed only when that cannot happen: the value is an integer, string or
+/// boolean literal, and every element of an array literal is a literal of exactly
+/// that kind. A cast value never qualifies: its translation may change the value
+/// (Snowflake TINYINT is NUMBER(38,0), ClickHouse Int8 wraps 257 to 1). Decimal, float and exponent
+/// numbers never qualify, since targets may round them (1 vs 1.00000000000000001).
+/// In every other case the VARIANT cast is kept.
+fn strip_variant(value: Expression, array: &Expression) -> Expression {
+    fn is_variant(dt: &DataType) -> bool {
+        matches!(dt, DataType::Custom { name } if name.eq_ignore_ascii_case("VARIANT"))
+    }
+    fn strip(expr: &Expression) -> Option<Expression> {
+        match expr {
+            Expression::Paren(p) => strip(&p.this).map(|this| {
+                Expression::Paren(Box::new(Paren {
+                    this,
+                    trailing_comments: p.trailing_comments.clone(),
+                }))
+            }),
+            Expression::Neg(u) => strip(&u.this).map(|this| {
+                Expression::Neg(Box::new(UnaryOp {
+                    this,
+                    inferred_type: None,
+                }))
+            }),
+            Expression::Cast(c) | Expression::TryCast(c) if is_variant(&c.to) => {
+                Some(strip(&c.this).unwrap_or_else(|| c.this.clone()))
+            }
+            Expression::Cast(c) => strip(&c.this).map(|this| {
+                let mut c = c.clone();
+                c.this = this;
+                Expression::Cast(c)
+            }),
+            Expression::TryCast(c) => strip(&c.this).map(|this| {
+                let mut c = c.clone();
+                c.this = this;
+                Expression::TryCast(c)
+            }),
+            Expression::Function(f)
+                if f.args.len() == 1 && f.name.eq_ignore_ascii_case("TO_VARIANT") =>
+            {
+                Some(strip(&f.args[0]).unwrap_or_else(|| f.args[0].clone()))
+            }
+            _ => None,
+        }
+    }
+    let Some(stripped) = strip(&value) else {
+        return value;
+    };
+    // VARIANT only under a concrete cast (`x::VARIANT::INT`): the value is not a
+    // VARIANT, so removing it cannot change the result.
+    fn is_concrete_cast(expr: &Expression) -> bool {
+        match expr {
+            Expression::Paren(p) => is_concrete_cast(&p.this),
+            Expression::Neg(u) => is_concrete_cast(&u.this),
+            Expression::Cast(c) | Expression::TryCast(c) => !is_variant(&c.to),
+            _ => false,
+        }
+    }
+    if is_concrete_cast(&value) {
+        return stripped;
+    }
+    // Otherwise strip only when the value's kind is visible and every element of an
+    // array literal is a literal of that same kind.
+    let elements = match unwrap_parens(array) {
+        Expression::Array(a) => Some(&a.expressions),
+        Expression::ArrayFunc(a) => Some(&a.expressions),
+        _ => None,
+    };
+    let same_type = match (literal_kind(&stripped), elements) {
+        (Some(kind), Some(elements)) => elements
+            .iter()
+            .filter(|e| !matches!(e, Expression::Null(_)))
+            .all(|e| literal_kind(e) == Some(kind)),
+        _ => false,
+    };
+    if same_type {
+        stripped
+    } else {
+        value
+    }
+}
+
+/// Snowflake `ARRAY_CONTAINS(value, array)` written in the target's argument order.
+/// Each argument is used once. Snowflake's NULL rules (a NULL value matches a NULL
+/// element; a miss is FALSE even when the array has NULL elements) are not kept:
+/// the result follows the target function's own NULL handling.
+fn snowflake_array_contains(
+    array: Expression,
+    value: Expression,
+    target: DialectType,
+) -> Expression {
+    match target {
+        // BigQuery: (value IN UNNEST(array)). It uses the value once with no
+        // subquery, so aggregates and window functions stay valid. See
+        // https://cloud.google.com/bigquery/docs/reference/standard-sql/operators#in_operators
+        // ("IN UNNEST"); its NULL handling is that of IN.
+        DialectType::BigQuery => Expression::Paren(Box::new(Paren {
+            this: Expression::In(Box::new(In {
+                this: value,
+                expressions: Vec::new(),
+                query: None,
+                not: false,
+                global: false,
+                unnest: Some(Box::new(array)),
+                is_field: false,
+            })),
+            trailing_comments: Vec::new(),
+        })),
+        DialectType::ClickHouse => Expression::Function(Box::new(Function::new(
+            "has".to_string(),
+            vec![array, value],
+        ))),
+        // (value = ANY(array)), with ARRAY[...] for a bracket literal.
+        DialectType::PostgreSQL | DialectType::Redshift => {
+            let array = match array {
+                Expression::Array(a) => Expression::ArrayFunc(Box::new(ArrayConstructor {
+                    expressions: a.expressions,
+                    bracket_notation: false,
+                    use_list_keyword: false,
+                    inferred_type: a.inferred_type,
+                })),
+                other => other,
+            };
+            Expression::Paren(Box::new(Paren {
+                this: Expression::Any(Box::new(QuantifiedExpr {
+                    this: value,
+                    subquery: array,
+                    op: Some(QuantifiedOp::Eq),
+                })),
+                trailing_comments: Vec::new(),
+            }))
+        }
+        _ => Expression::Function(Box::new(Function::new(
+            "ARRAY_CONTAINS".to_string(),
+            vec![array, value],
+        ))),
+    }
 }

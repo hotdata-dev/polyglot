@@ -727,6 +727,26 @@ impl DialectImpl for BigQueryDialect {
                 let array_expr = f.this;
                 let value_expr = f.expression;
 
+                // Rename the element alias when `_col` is already a column or table
+                // name in the array or value, so the alias cannot capture it.
+                let mut taken = std::collections::HashSet::new();
+                for e in [&array_expr, &value_expr] {
+                    for c in crate::traversal::get_columns(e) {
+                        if let Expression::Column(c) = c {
+                            taken.insert(c.name.name.to_lowercase());
+                            if let Some(t) = &c.table {
+                                taken.insert(t.name.to_lowercase());
+                            }
+                        }
+                    }
+                }
+                let mut alias = "_col".to_string();
+                let mut i = 2;
+                while taken.contains(&alias) {
+                    alias = format!("_col_{i}");
+                    i += 1;
+                }
+
                 // Build: SELECT 1 FROM UNNEST(array) AS _col WHERE _col = value
                 let unnest = Expression::Unnest(Box::new(UnnestFunc {
                     this: array_expr,
@@ -738,7 +758,7 @@ impl DialectImpl for BigQueryDialect {
                 }));
                 let aliased_unnest = Expression::Alias(Box::new(Alias {
                     this: unnest,
-                    alias: Identifier::new("_col"),
+                    alias: Identifier::new(&alias),
                     column_aliases: Vec::new(),
                     alias_explicit_as: false,
                     alias_keyword: None,
@@ -747,7 +767,7 @@ impl DialectImpl for BigQueryDialect {
                     inferred_type: None,
                 }));
                 let col_ref = Expression::boxed_column(Column {
-                    name: Identifier::new("_col"),
+                    name: Identifier::new(&alias),
                     table: None,
                     join_mark: false,
                     trailing_comments: Vec::new(),

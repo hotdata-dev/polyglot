@@ -11891,6 +11891,285 @@ mod tests {
         assert_eq!(result[0], "SELECT ARRAY_CONTAINS(x, [1, NULL, 3])");
     }
 
+    fn sf_to(sql: &str, target: DialectType) -> String {
+        Dialect::get(DialectType::Snowflake)
+            .transpile(sql, target)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_arg_order() {
+        // Snowflake ARRAY_CONTAINS(value, array): other targets take the array first.
+        let cases = [
+            (
+                DialectType::DataFusion,
+                "SELECT array_contains(arr, 2) FROM t",
+            ),
+            (DialectType::ClickHouse, "SELECT has(arr, 2) FROM t"),
+            (DialectType::PostgreSQL, "SELECT (2 = ANY(arr)) FROM t"),
+            (DialectType::Spark, "SELECT ARRAY_CONTAINS(arr, 2) FROM t"),
+            (
+                DialectType::Databricks,
+                "SELECT ARRAY_CONTAINS(arr, 2) FROM t",
+            ),
+            (DialectType::Trino, "SELECT CONTAINS(arr, 2) FROM t"),
+            (
+                DialectType::Drill,
+                "SELECT REPEATED_CONTAINS(arr, 2) FROM t",
+            ),
+            (DialectType::BigQuery, "SELECT (2 IN UNNEST(arr)) FROM t"),
+        ];
+        for (target, expected) in cases {
+            let sql = "SELECT ARRAY_CONTAINS(2, arr) FROM t";
+            assert_eq!(sf_to(sql, target), expected, "{sql} -> {target:?}");
+        }
+        // Same-dialect round trip is unchanged.
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(2::VARIANT, arr) FROM t",
+                DialectType::Snowflake
+            ),
+            "SELECT ARRAY_CONTAINS(CAST(2 AS VARIANT), arr) FROM t"
+        );
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_args_used_once() {
+        // No NULL guards: each argument appears exactly once in the output.
+        let sql = "SELECT ARRAY_CONTAINS(CASE WHEN RANDOM() < 0.5 THEN NULL ELSE 1 END, [1, NULL])";
+        for target in [
+            DialectType::DataFusion,
+            DialectType::ClickHouse,
+            DialectType::PostgreSQL,
+            DialectType::Spark,
+            DialectType::Trino,
+            DialectType::BigQuery,
+        ] {
+            let out = sf_to(sql, target);
+            assert_eq!(
+                out.to_uppercase().matches("RAND").count(),
+                1,
+                "{target:?}: {out}"
+            );
+            // The needle and the array literal each hold one NULL.
+            assert_eq!(out.matches("NULL").count(), 2, "{target:?}: {out}");
+        }
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_variant_strip() {
+        let df = DialectType::DataFusion;
+        // Removed when the value's type matches every element of an array literal.
+        for sql in [
+            "SELECT ARRAY_CONTAINS(2::VARIANT, [1, 2])",
+            "SELECT ARRAY_CONTAINS(2::VARIANT::VARIANT, [1, 2])",
+            "SELECT ARRAY_CONTAINS(TO_VARIANT(2), [1, 2])",
+            "SELECT ARRAY_CONTAINS(TRY_CAST(2 AS VARIANT), [1, 2])",
+        ] {
+            assert_eq!(sf_to(sql, df), "SELECT array_contains([1, 2], 2)", "{sql}");
+        }
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(2::VARIANT, ([1, 2]))", df),
+            "SELECT array_contains(([1, 2]), 2)"
+        );
+        // Parentheses, negation and an outer cast are looked through.
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS((2::VARIANT), [1, 2])", df),
+            "SELECT array_contains([1, 2], (2))"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(-1::VARIANT, [1, -1])", df),
+            "SELECT array_contains([1, -1], -1)"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(x::VARIANT::INT, arr) FROM t", df),
+            "SELECT array_contains(arr, CAST(x AS INT)) FROM t"
+        );
+        // Kept unless the types visibly match: Snowflake does not match 1 with '1',
+        // and without VARIANT the target may coerce and match.
+        // Decimal and float literals never qualify: targets may round them.
+        // A cast value never qualifies: ClickHouse Int8 wraps 257 to 1.
+        for (sql, expected) in [
+            (
+                "SELECT ARRAY_CONTAINS((CAST(257 AS TINYINT))::VARIANT, [1])",
+                "SELECT has([1], CAST((CAST(257 AS Nullable(Int8))) AS VARIANT))",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS((CAST(65537 AS SMALLINT))::VARIANT, [1])",
+                "SELECT has([1], CAST((CAST(65537 AS Nullable(Int16))) AS VARIANT))",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS((CAST(4294967297 AS INT))::VARIANT, [1])",
+                "SELECT has([1], CAST((CAST(4294967297 AS Nullable(Int32))) AS VARIANT))",
+            ),
+        ] {
+            assert_eq!(sf_to(sql, DialectType::ClickHouse), expected, "{sql}");
+        }
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(1::VARIANT, [1.00000000000000001])",
+                df
+            ),
+            "SELECT array_contains([1.00000000000000001], CAST(1 AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(1::VARIANT, [1.00000000000000001])",
+                DialectType::ClickHouse
+            ),
+            "SELECT has([1.00000000000000001], CAST(1 AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(9007199254740993::VARIANT, [9007199254740992.0])",
+                df
+            ),
+            "SELECT array_contains([9007199254740992.0], CAST(9007199254740993 AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(1.5::VARIANT, [1.5])", df),
+            "SELECT array_contains([1.5], CAST(1.5 AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS('a'::VARIANT, ['a', NULL])", df),
+            "SELECT array_contains(['a', NULL], 'a')"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(2::VARIANT, arr) FROM t", df),
+            "SELECT array_contains(arr, CAST(2 AS VARIANT)) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(x::VARIANT, ['1']) FROM t", df),
+            "SELECT array_contains(['1'], CAST(x AS VARIANT)) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(1::VARIANT, (['1']))", df),
+            "SELECT array_contains((['1']), CAST(1 AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(TO_VARIANT(1 + 0), ['1'])", df),
+            "SELECT array_contains(['1'], to_variant(1 + 0))"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(b::VARIANT, [1]) FROM t",
+                DialectType::ClickHouse
+            ),
+            "SELECT has([1], CAST(b AS VARIANT)) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(1::VARIANT, ['1'])", df),
+            "SELECT array_contains(['1'], CAST(1 AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(TRUE::VARIANT, [1])",
+                DialectType::ClickHouse
+            ),
+            "SELECT has([1], CAST(TRUE AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS('1'::VARIANT, [1])",
+                DialectType::PostgreSQL
+            ),
+            "SELECT (CAST('1' AS VARIANT) = ANY(ARRAY[1]))"
+        );
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_not_swapped() {
+        // An array literal as the first argument is not Snowflake's signature: no swap.
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS([1, 2, NULL], 1)",
+                DialectType::DataFusion
+            ),
+            "SELECT array_contains([1, 2, NULL], 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(ARRAY_CONSTRUCT(1, 2), 1)",
+                DialectType::Spark
+            ),
+            "SELECT ARRAY_CONTAINS(ARRAY(1, 2), 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(([1, 2]), 1)",
+                DialectType::DataFusion
+            ),
+            "SELECT array_contains(([1, 2]), 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS((ARRAY_CONSTRUCT(1, 2)), 1)",
+                DialectType::DataFusion
+            ),
+            "SELECT array_contains(([1, 2]), 1)"
+        );
+        // LIST_CONTAINS / LIST_HAS already take the array first.
+        assert_eq!(
+            sf_to(
+                "SELECT LIST_CONTAINS(arr, 1) FROM t",
+                DialectType::DataFusion
+            ),
+            "SELECT array_contains(arr, 1) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT LIST_CONTAINS(arr, 1) FROM t", DialectType::Spark),
+            "SELECT ARRAY_CONTAINS(arr, 1) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT LIST_HAS(arr, 1) FROM t", DialectType::DataFusion),
+            "SELECT array_contains(arr, 1) FROM t"
+        );
+    }
+
+    #[test]
+    fn test_array_contains_bigquery_in_unnest() {
+        // BigQuery: value IN UNNEST(array), so aggregates and window functions in the
+        // value stay valid (no subquery, value used once).
+        let bq = DialectType::BigQuery;
+        let cases = [
+            (
+                "SELECT ARRAY_CONTAINS(ROW_NUMBER() OVER (ORDER BY x), [1]) FROM t",
+                "SELECT (ROW_NUMBER() OVER (ORDER BY x NULLS LAST) IN UNNEST([1])) FROM t",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS(COUNT(*), [3]) FROM t",
+                "SELECT (COUNT(*) IN UNNEST([3])) FROM t",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS(BITAND_AGG(x), [1]) AS r FROM t",
+                "SELECT (BITAND_AGG(x) IN UNNEST([1])) AS r FROM t",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS(_col, arr) FROM t",
+                "SELECT (_col IN UNNEST(arr)) FROM t",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(sf_to(sql, bq), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_array_contains_bigquery_alias_does_not_capture_value() {
+        // The UNNEST element alias must not shadow a `_col` column in the value.
+        let result = Dialect::get(DialectType::Spark)
+            .transpile(
+                "SELECT ARRAY_CONTAINS(arr, _col) FROM t",
+                DialectType::BigQuery,
+            )
+            .unwrap();
+        assert_eq!(
+            result[0],
+            "SELECT EXISTS(SELECT 1 FROM UNNEST(arr) AS _col_2 WHERE _col_2 = _col) FROM t"
+        );
+    }
+
     #[test]
     fn test_array_contains_snowflake_to_duckdb() {
         let dialect = Dialect::get(DialectType::Snowflake);
