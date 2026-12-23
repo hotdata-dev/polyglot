@@ -17281,6 +17281,48 @@ pub(super) fn expr_to_string(expr: &Expression) -> String {
     }
 }
 
+/// Lowers Snowflake's numeric TO_NUMBER overload to CAST(x AS DECIMAL(p, s)), or
+/// TRY_CAST for the TRY_ forms. The traversal does not visit TO_NUMBER's arguments,
+/// so a directly nested TO_NUMBER is lowered here as well.
+fn snowflake_to_number_decimal_cast(n: &ToNumber) -> Option<Expression> {
+    let literal = |arg: &Option<Box<Expression>>, default: u32| match arg.as_deref() {
+        None => Some(default),
+        Some(Expression::Literal(lit)) => match lit.as_ref() {
+            Literal::Number(v) => v.parse::<u32>().ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (None, None, Some(precision), Some(scale)) = (
+        &n.format,
+        &n.nlsparam,
+        literal(&n.precision, 38),
+        literal(&n.scale, 0),
+    ) else {
+        return None;
+    };
+    let this = match n.this.as_ref() {
+        Expression::ToNumber(inner) => {
+            snowflake_to_number_decimal_cast(inner).unwrap_or_else(|| *n.this.clone())
+        }
+        _ => *n.this.clone(),
+    };
+    let Expression::Cast(cast) = operators::cast_expr(
+        this,
+        DataType::Decimal {
+            precision: Some(precision),
+            scale: Some(scale),
+        },
+    ) else {
+        unreachable!()
+    };
+    Some(if n.safe.is_some() {
+        Expression::TryCast(cast)
+    } else {
+        Expression::Cast(cast)
+    })
+}
+
 pub(super) fn normalize_source_functions(
     e: &Expression,
     context: &NormalizationContext,
@@ -17446,6 +17488,24 @@ pub(super) fn normalize_source_functions(
                 "APPROX_PERCENTILE accuracy has no BigQuery equivalent",
                 "BigQuery",
             ));
+        }
+    }
+    // Snowflake TO_NUMBER / TO_DECIMAL / TO_NUMERIC return NUMBER(precision, scale),
+    // default NUMBER(38, 0), so the input is rounded to `scale` digits:
+    // TO_NUMBER('3.5') is 4, not 3.5. DuckDB and DataFusion casts to DECIMAL round
+    // half away from zero, matching Snowflake; TRY_ forms map to TRY_CAST.
+    // Known limits: exponent strings ('1e2') fail on DataFusion's DECIMAL cast, and
+    // 'E' (0 in Snowflake) fails on both. Format-model overloads are left alone.
+    if context.source == DialectType::Snowflake
+        && matches!(
+            context.target,
+            DialectType::DuckDB | DialectType::DataFusion
+        )
+    {
+        if let Expression::ToNumber(n) = e {
+            if let Some(lowered) = snowflake_to_number_decimal_cast(n) {
+                return Ok(Some(lowered));
+            }
         }
     }
     if context.source == DialectType::Snowflake
