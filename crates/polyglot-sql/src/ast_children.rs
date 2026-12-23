@@ -35,9 +35,9 @@ pub(crate) trait AstNode {
     where
         F: FnMut(&[ChildPathSegment], &'ast Expression);
 
-    fn visit_expressions_mut<F>(&mut self, visitor: &mut F)
-    where
-        F: FnMut(&mut Expression);
+    /// Keep the callback type erased here so every caller shares one generated
+    /// walker per AST type, even inside generic transforms (#605).
+    fn visit_expressions_mut(&mut self, visitor: &mut dyn FnMut(&mut Expression));
 }
 
 pub(crate) fn for_each_child<'ast>(
