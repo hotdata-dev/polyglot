@@ -38,6 +38,16 @@ pub use explain::*;
 #[cfg(feature = "bindings")]
 use ts_rs::TS;
 
+// Select the shared walker for all AST declarations here and in submodules.
+// The derive crate retains its original AstNode macro for older 0.14.x clients.
+mod polyglot_sql_ast_derive {
+    #[cfg(target_os = "wasi")]
+    pub use ::polyglot_sql_ast_derive::deserialize_payloads_with;
+    pub use ::polyglot_sql_ast_derive::SharedAstNode as AstNode;
+    #[cfg(feature = "stacker")]
+    pub use ::polyglot_sql_ast_derive::StackSafeClone;
+}
+
 /// Helper function for serde default value
 fn default_true() -> bool {
     true
@@ -92,7 +102,9 @@ where
     target_os = "wasi",
     polyglot_sql_ast_derive::deserialize_payloads_with("deserialize_expression_payload")
 )]
-#[derive(polyglot_sql_ast_derive::AstNode, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(polyglot_sql_ast_derive::AstNode, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "stacker", derive(polyglot_sql_ast_derive::StackSafeClone))]
+#[cfg_attr(not(feature = "stacker"), derive(Clone))]
 #[cfg_attr(feature = "bindings", derive(TS))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "bindings", ts(export))]
@@ -5178,6 +5190,10 @@ pub struct LikeOp {
     /// Quantifier: ANY, ALL, or SOME
     #[serde(default)]
     pub quantifier: Option<String>,
+    /// Keep a surrounding NOT before the whole predicate. Moving it to the
+    /// operator changes the meaning of quantified comparisons (ANY/ALL).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefix_not: bool,
     /// Inferred data type from type annotation
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ast(skip)]
@@ -5191,6 +5207,7 @@ impl LikeOp {
             right,
             escape: None,
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         }
     }
@@ -5201,6 +5218,7 @@ impl LikeOp {
             right,
             escape: Some(escape),
             quantifier: None,
+            prefix_not: false,
             inferred_type: None,
         }
     }

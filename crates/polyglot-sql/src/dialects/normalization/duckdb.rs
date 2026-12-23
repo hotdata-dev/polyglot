@@ -350,6 +350,9 @@ fn prepare_datafusion_division(expr: Expression) -> Result<Expression> {
     // not revisited, so a Div generated from `//` cannot be mistaken for a
     // source `/`, even across nested integer divisions.
     crate::traversal::transform_all(expr, &|mut expr| {
+        if let Expression::IntDiv(division) = expr {
+            return datafusion_int_div(*division);
+        }
         match &mut expr {
             Expression::Div(b) => {
                 // Integer, decimal and unresolved source operands need
@@ -375,32 +378,32 @@ fn prepare_datafusion_division(expr: Expression) -> Result<Expression> {
                     decimals: Some(Expression::number(0)),
                 }));
             }
-            Expression::IntDiv(_) => {
-                let Expression::IntDiv(mut division) = expr else {
-                    unreachable!()
-                };
-                let kind = combine(
-                    datafusion_numeric_kind(&division.this),
-                    datafusion_numeric_kind(&division.expression),
-                );
-                if kind == NumericKind::Unknown {
-                    return Err(unresolved_division(DialectType::DataFusion));
-                }
-                if kind == NumericKind::Decimal {
-                    division.this = as_double(division.this);
-                }
-                return Ok(Expression::Div(Box::new(BinaryOp::new(
-                    division.this,
-                    Expression::Function(Box::new(Function::new(
-                        "NULLIF".to_string(),
-                        vec![division.expression, Expression::number(0)],
-                    ))),
-                ))));
-            }
             _ => {}
         }
         Ok(expr)
     })
+}
+
+/// DuckDB `a // b` for DataFusion: `a / NULLIF(b, 0)`, with a decimal operand
+/// made floating first. Operands of unknown type are an error.
+fn datafusion_int_div(mut division: BinaryFunc) -> Result<Expression> {
+    let kind = combine(
+        datafusion_numeric_kind(&division.this),
+        datafusion_numeric_kind(&division.expression),
+    );
+    if kind == NumericKind::Unknown {
+        return Err(unresolved_division(DialectType::DataFusion));
+    }
+    if kind == NumericKind::Decimal {
+        division.this = as_double(division.this);
+    }
+    Ok(Expression::Div(Box::new(BinaryOp::new(
+        division.this,
+        Expression::Function(Box::new(Function::new(
+            "NULLIF".to_string(),
+            vec![division.expression, Expression::number(0)],
+        ))),
+    ))))
 }
 
 pub(in crate::dialects) fn prepare_integer_division(

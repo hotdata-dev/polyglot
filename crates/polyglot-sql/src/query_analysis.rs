@@ -8,7 +8,7 @@
 use crate::ast_transforms::get_output_column_names_for_dialect;
 use crate::dialects::{Dialect, DialectType};
 use crate::expressions::{DataType, Expression, Identifier, JoinKind, TableRef, With};
-use crate::lineage::{ScopedLineage, TraceNode};
+use crate::lineage::{ProjectionScope, ScopedLineage, TraceNode};
 use crate::optimizer::annotate_types::annotate_types;
 use crate::optimizer::qualify_schema_aware_expression;
 use crate::schema::{MappingSchema, Schema};
@@ -400,25 +400,30 @@ fn analyze_query_inner(sql: &str, options: AnalyzeQueryOptions) -> Result<QueryA
         QueryShape::Select
     };
 
+    // Build the projection lineage index once. Each set-operation branch
+    // can then trace its outputs without copying every scope below it.
+    let (projections, set_operations) = {
+        let lineage = ScopedLineage::new(
+            scope.clone(),
+            &[],
+            options.dialect,
+            mapping_schema.as_ref().map(|s| s as &dyn Schema),
+        );
+        let root = lineage.projection_scope(&scope);
+        (
+            projection_facts_for_query(&expression, root, options.dialect, &nullability_context),
+            set_operation_facts(&expression, root, options.dialect, &nullability_context),
+        )
+    };
     Ok(QueryAnalysis {
         shape,
         ctes: collect_cte_names(&expression),
         cte_facts,
-        projections: projection_facts_for_query(
-            &expression,
-            &scope,
-            options.dialect,
-            &nullability_context,
-        ),
+        projections,
         relations: relation_facts(&scope, mapping_schema.as_ref(), options.dialect),
         base_tables: base_table_facts(&scope, mapping_schema.as_ref(), options.dialect),
         star_projections,
-        set_operations: set_operation_facts(
-            &expression,
-            &scope,
-            options.dialect,
-            &nullability_context,
-        ),
+        set_operations,
         column_uses: column_uses::collect(
             &original_scope,
             &scope,
@@ -553,7 +558,6 @@ impl AnalysisSchemaInfo {
 }
 
 struct NullabilityContext<'a> {
-    lineage: RefCell<HashMap<*const Scope, ScopedLineage<'a>>>,
     output_types: RefCell<crate::optimizer::set_operation_types::OutputResolver>,
     schema: Option<&'a AnalysisSchemaInfo>,
     mapping_schema: Option<&'a MappingSchema>,
@@ -585,7 +589,6 @@ impl<'a> NullabilityContext<'a> {
         uncertain_columns: &'a HashMap<(usize, usize), ReferenceConfidence>,
     ) -> Self {
         let mut context = Self {
-            lineage: RefCell::new(HashMap::new()),
             output_types: RefCell::new(crate::optimizer::set_operation_types::OutputResolver::new(
                 dialect,
             )),
@@ -645,7 +648,7 @@ impl<'a> NullabilityContext<'a> {
         let recursive = with_clause(crate::scope::scope_query(&scope.expression))
             .is_some_and(|with| with.recursive);
         for child in &scope.cte_scopes {
-            if let Expression::Cte(cte) = &child.expression {
+            if let Expression::Cte(cte) = &*child.expression {
                 let name = &cte.alias;
                 let child_id = self.index_scope(child, ctes.clone(), recursive.then_some(name));
                 ctes.insert(
@@ -788,7 +791,7 @@ fn expanded_star_columns(
             }
         }
 
-        match &source.expression {
+        match &*source.expression {
             // The resolver derives PIVOT and UNPIVOT outputs from the IN list.
             Expression::Pivot(_) | Expression::Unpivot(_) => columns.extend(
                 resolver
@@ -1007,7 +1010,7 @@ fn with_clause(expression: &Expression) -> Option<&With> {
 
 fn projection_facts_for_query(
     expression: &Expression,
-    scope: &Scope,
+    scope: ProjectionScope<'_>,
     dialect: DialectType,
     nullability_context: &NullabilityContext<'_>,
 ) -> Vec<ProjectionFact> {
@@ -1040,7 +1043,6 @@ fn projection_facts_for_query(
                     .cloned()
                     .or_else(|| projection_name(projection)),
                 projection,
-                expression,
                 scope,
                 dialect,
                 nullability_context,
@@ -1203,23 +1205,14 @@ fn projection_fact(
     index: usize,
     name: Option<String>,
     projection: &Expression,
-    _query: &Expression,
-    scope: &Scope,
+    prepared: ProjectionScope<'_>,
     dialect: DialectType,
     nullability_context: &NullabilityContext<'_>,
 ) -> ProjectionFact {
+    let scope = prepared.scope;
     let inner = unwrap_projection_alias(projection);
     let is_star = projection_is_star(inner);
     let kind = transform_kind(inner);
-    let mut lineage = nullability_context.lineage.borrow_mut();
-    let prepared = lineage.entry(scope as *const Scope).or_insert_with(|| {
-        ScopedLineage::new(
-            scope.clone(),
-            &[],
-            dialect,
-            nullability_context.mapping_schema.map(|s| s as &dyn Schema),
-        )
-    });
     // A traced node whose leaves are constants has no upstream columns.
     let mut upstream = prepared
         .output(index)
@@ -2407,7 +2400,7 @@ fn source_columns(
     mapping_schema: Option<&crate::schema::MappingSchema>,
     dialect: DialectType,
 ) -> Vec<String> {
-    match &source.expression {
+    match &*source.expression {
         Expression::Table(table) => mapping_schema
             .and_then(|schema| {
                 schema
@@ -2439,7 +2432,7 @@ fn source_table_name(source: &SourceInfo) -> Option<String> {
 }
 
 fn source_alias(source: &SourceInfo) -> Option<String> {
-    match &source.expression {
+    match &*source.expression {
         Expression::Table(table) => table.alias.as_ref().map(|alias| alias.name.clone()),
         Expression::Subquery(subquery) => subquery.alias.as_ref().map(|alias| alias.name.clone()),
         _ => None,
@@ -2467,7 +2460,7 @@ struct RelationIdentity {
 }
 
 fn source_table_identity(source: &SourceInfo) -> Option<RelationIdentity> {
-    match &source.expression {
+    match &*source.expression {
         Expression::Table(table) => Some(table_identity(table)),
         _ => None,
     }
@@ -2484,7 +2477,7 @@ fn table_identity(table: &TableRef) -> RelationIdentity {
 
 fn set_operation_facts(
     expression: &Expression,
-    scope: &Scope,
+    scope: ProjectionScope<'_>,
     dialect: DialectType,
     nullability: &NullabilityContext<'_>,
 ) -> Vec<SetOperationFact> {
@@ -2495,139 +2488,51 @@ fn set_operation_facts(
 
 fn collect_set_operation_facts(
     expression: &Expression,
-    scope: &Scope,
+    scope: ProjectionScope<'_>,
     dialect: DialectType,
     nullability: &NullabilityContext<'_>,
     facts: &mut Vec<SetOperationFact>,
 ) {
-    match expression {
-        Expression::Union(union) => {
-            facts.push(SetOperationFact {
-                kind: "union".to_string(),
-                all: union.all,
-                distinct: union.distinct,
-                output_columns: get_output_column_names_for_dialect(expression, Some(dialect)),
-                branches: set_operation_branches(
-                    &union.left,
-                    &union.right,
-                    scope,
-                    dialect,
-                    SetOperationBranchRole::Value,
-                    nullability,
-                ),
-            });
-            collect_set_operation_facts(
-                &union.left,
-                scope.union_scopes.first().unwrap_or(scope),
-                dialect,
-                nullability,
-                facts,
-            );
-            collect_set_operation_facts(
-                &union.right,
-                scope.union_scopes.get(1).unwrap_or(scope),
-                dialect,
-                nullability,
-                facts,
-            );
-        }
-        Expression::Intersect(intersect) => {
-            facts.push(SetOperationFact {
-                kind: "intersect".to_string(),
-                all: intersect.all,
-                distinct: intersect.distinct,
-                output_columns: get_output_column_names_for_dialect(expression, Some(dialect)),
-                branches: set_operation_branches(
-                    &intersect.left,
-                    &intersect.right,
-                    scope,
-                    dialect,
-                    SetOperationBranchRole::Filter,
-                    nullability,
-                ),
-            });
-            collect_set_operation_facts(
-                &intersect.left,
-                scope.union_scopes.first().unwrap_or(scope),
-                dialect,
-                nullability,
-                facts,
-            );
-            collect_set_operation_facts(
-                &intersect.right,
-                scope.union_scopes.get(1).unwrap_or(scope),
-                dialect,
-                nullability,
-                facts,
-            );
-        }
-        Expression::Except(except) => {
-            facts.push(SetOperationFact {
-                kind: "except".to_string(),
-                all: except.all,
-                distinct: except.distinct,
-                output_columns: get_output_column_names_for_dialect(expression, Some(dialect)),
-                branches: set_operation_branches(
-                    &except.left,
-                    &except.right,
-                    scope,
-                    dialect,
-                    SetOperationBranchRole::Filter,
-                    nullability,
-                ),
-            });
-            collect_set_operation_facts(
-                &except.left,
-                scope.union_scopes.first().unwrap_or(scope),
-                dialect,
-                nullability,
-                facts,
-            );
-            collect_set_operation_facts(
-                &except.right,
-                scope.union_scopes.get(1).unwrap_or(scope),
-                dialect,
-                nullability,
-                facts,
-            );
-        }
-        Expression::Subquery(subquery) => {
-            collect_set_operation_facts(&subquery.this, scope, dialect, nullability, facts);
-        }
-        _ => {}
-    }
-}
+    use SetOperationBranchRole::{Filter, Value};
 
-fn set_operation_branches(
-    left: &Expression,
-    right: &Expression,
-    scope: &Scope,
-    dialect: DialectType,
-    right_role: SetOperationBranchRole,
-    nullability: &NullabilityContext<'_>,
-) -> Vec<SetOperationBranchFact> {
-    vec![
-        SetOperationBranchFact {
-            index: 0,
-            role: SetOperationBranchRole::Value,
-            projections: projection_facts_for_query(
-                left,
-                scope.union_scopes.first().unwrap_or(scope),
-                dialect,
-                nullability,
-            ),
-        },
-        SetOperationBranchFact {
-            index: 1,
-            role: right_role,
-            projections: projection_facts_for_query(
-                right,
-                scope.union_scopes.get(1).unwrap_or(scope),
-                dialect,
-                nullability,
-            ),
-        },
-    ]
+    let (kind, all, distinct, left, right, right_role) = match expression {
+        Expression::Union(op) => ("union", op.all, op.distinct, &op.left, &op.right, Value),
+        Expression::Intersect(op) => (
+            "intersect",
+            op.all,
+            op.distinct,
+            &op.left,
+            &op.right,
+            Filter,
+        ),
+        Expression::Except(op) => ("except", op.all, op.distinct, &op.left, &op.right, Filter),
+        Expression::Subquery(subquery) => {
+            return collect_set_operation_facts(&subquery.this, scope, dialect, nullability, facts);
+        }
+        _ => return,
+    };
+    let left_scope = scope.branch(0);
+    let right_scope = scope.branch(1);
+    facts.push(SetOperationFact {
+        kind: kind.to_string(),
+        all,
+        distinct,
+        output_columns: get_output_column_names_for_dialect(expression, Some(dialect)),
+        branches: vec![
+            SetOperationBranchFact {
+                index: 0,
+                role: Value,
+                projections: projection_facts_for_query(left, left_scope, dialect, nullability),
+            },
+            SetOperationBranchFact {
+                index: 1,
+                role: right_role,
+                projections: projection_facts_for_query(right, right_scope, dialect, nullability),
+            },
+        ],
+    });
+    collect_set_operation_facts(left, left_scope, dialect, nullability, facts);
+    collect_set_operation_facts(right, right_scope, dialect, nullability, facts);
 }
 
 fn non_empty_string(value: String) -> Option<String> {

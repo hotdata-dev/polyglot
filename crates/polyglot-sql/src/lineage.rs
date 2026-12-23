@@ -15,7 +15,8 @@ use crate::optimizer::qualify_schema_aware_expression;
 use crate::resolver::pivot_generated_output_columns;
 use crate::schema::{normalize_name, Schema};
 use crate::scope::{
-    build_scope, find_all_in_scope, Scope, ScopeType, SourceInfo as ScopeSourceInfo, SourceKind,
+    build_scope_for_dialect, find_all_in_scope, Scope, ScopeType, SourceInfo as ScopeSourceInfo,
+    SourceKind,
 };
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -468,7 +469,7 @@ fn lineage_from_column_ref(
     dialect: Option<DialectType>,
     trim_selects: bool,
 ) -> Result<LineageNode> {
-    let scope = build_scope(sql);
+    let scope = build_scope_for_dialect(sql, &HashMap::new(), dialect);
     #[cfg(feature = "generate")]
     let uses = crate::query_analysis::lineage_column_uses(
         &lineage_normalized_expression(_original),
@@ -1222,8 +1223,8 @@ pub fn collect_source_tables(node: &LineageNode, tables: &mut HashSet<String>) {
 // Core recursive lineage builder
 // ---------------------------------------------------------------------------
 
-/// Maximum recursion depth for lineage tracing to prevent stack overflow
-/// on circular or deeply nested CTE chains.
+/// Limit dependency depth (e.g. circular or deeply nested CTE references).
+/// Traversing the binary tree of a set operation does not follow a dependency.
 const MAX_LINEAGE_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1284,7 +1285,10 @@ impl<'a> ScopedLineage<'a> {
         dialect: Option<DialectType>,
     ) -> Result<Self> {
         let prepared = prepare_lineage_expression(sql, schema, dialect, schema.is_some())?;
-        let (context, root) = LineageScopeContext::from_scope(build_scope(&prepared), schema);
+        let (context, root) = LineageScopeContext::from_scope(
+            build_scope_for_dialect(&prepared, &HashMap::new(), dialect),
+            schema,
+        );
         Ok(Self {
             context,
             root,
@@ -1317,6 +1321,35 @@ impl<'a> ScopedLineage<'a> {
     }
 }
 
+/// Keep the original scope (used for nullability and fallback resolution)
+/// paired with its position in the shared lineage index.
+#[cfg(feature = "generate")]
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectionScope<'a> {
+    pub(crate) scope: &'a Scope,
+    lineage: &'a ScopedLineage<'a>,
+    id: ScopeId,
+}
+
+#[cfg(feature = "generate")]
+impl ProjectionScope<'_> {
+    pub(crate) fn branch(self, index: usize) -> Self {
+        let Some(scope) = self.scope.union_scopes.get(index) else {
+            return self;
+        };
+        Self {
+            scope,
+            lineage: self.lineage,
+            id: self.lineage.context.indexed(self.id).union_scopes[index],
+        }
+    }
+
+    pub(crate) fn output(self, ordinal: usize) -> Result<TraceNode> {
+        let ctes = &self.lineage.context.indexed(self.id).cte_scopes;
+        self.lineage.output_at(self.id, ordinal, ctes)
+    }
+}
+
 #[cfg(feature = "generate")]
 impl<'a> ScopedLineage<'a> {
     pub(crate) fn new(
@@ -1331,7 +1364,7 @@ impl<'a> ScopedLineage<'a> {
         context.cte_traces = Some(RefCell::new(HashMap::new()));
         let mut ctes = context.indexed(root).cte_scopes.clone();
         for cte_scope in inherited_ctes {
-            if let Expression::Cte(cte) = &cte_scope.expression {
+            if let Expression::Cte(cte) = &*cte_scope.expression {
                 if visible_ctes
                     .get(&crate::scope::cte_binding_key(&cte.alias, Some(dialect)))
                     .is_some_and(|source| source.expression == cte_scope.expression)
@@ -1413,17 +1446,29 @@ impl<'a> ScopedLineage<'a> {
         node
     }
 
+    pub(crate) fn projection_scope<'s>(&'s self, scope: &'s Scope) -> ProjectionScope<'s> {
+        ProjectionScope {
+            scope,
+            lineage: self,
+            id: self.root,
+        }
+    }
+
     pub(crate) fn output(&self, ordinal: usize) -> Result<TraceNode> {
+        self.output_at(self.root, ordinal, &self.ctes)
+    }
+
+    fn output_at(&self, id: ScopeId, ordinal: usize, ctes: &[ScopeId]) -> Result<TraceNode> {
         to_node_inner(
             ColumnRef::Index(ordinal),
             &self.context,
-            self.root,
+            id,
             self.dialect,
             "",
             "",
             "",
             false,
-            &self.ctes,
+            ctes,
             0,
         )
     }
@@ -1442,18 +1487,7 @@ impl<'a> ScopedLineage<'a> {
             .subquery_scopes
             .get(index)
             .ok_or_else(|| Error::internal("missing scalar subquery scope"))?;
-        to_node_inner(
-            ColumnRef::Index(ordinal),
-            &self.context,
-            scope_id,
-            self.dialect,
-            "",
-            "",
-            "",
-            false,
-            &self.ctes,
-            0,
-        )
+        self.output_at(scope_id, ordinal, &self.ctes)
     }
 }
 
@@ -1475,7 +1509,7 @@ impl<'a> LineageScopeContext<'a> {
             .into_iter()
             .map(|child| self.insert_scope(child))
             .collect();
-        let derived_table_scopes = std::mem::take(&mut scope.derived_table_scopes)
+        let derived_table_scopes: Vec<_> = std::mem::take(&mut scope.derived_table_scopes)
             .into_iter()
             .map(|child| self.insert_scope(child))
             .collect();
@@ -1493,6 +1527,11 @@ impl<'a> LineageScopeContext<'a> {
         // branches inherit that visibility through their compound query.
         for child in subquery_scopes.iter().chain(&union_scopes) {
             self.scopes[child.0].correlation_parent = Some(id);
+        }
+        for child in &derived_table_scopes {
+            if self.scope(*child).is_lateral {
+                self.scopes[child.0].correlation_parent = Some(id);
+            }
         }
         self.scopes.push(IndexedScope {
             correlation_parent: None,
@@ -1560,7 +1599,7 @@ fn to_node_inner(
         )));
     }
     let scope = context.scope(scope_id);
-    let scope_expr = &scope.expression;
+    let scope_expr = &*scope.expression;
 
     // Build combined CTE scopes: current scope's cte_scopes + ancestors
     let mut all_cte_scopes = context.indexed(scope_id).cte_scopes.clone();
@@ -1651,7 +1690,7 @@ fn to_node_inner(
                         .as_deref()
                         .is_some_and(|alias| alias.eq_ignore_ascii_case(star_table))
                     || matches!(
-                        &source_info.expression,
+                        &*source_info.expression,
                         Expression::Table(table_ref)
                             if table_name_from_table_ref(table_ref).eq_ignore_ascii_case(star_table)
                     );
@@ -1671,7 +1710,7 @@ fn to_node_inner(
                     trailing_comments: vec![],
                     span: None,
                 }),
-                source_info.expression.clone(),
+                (*source_info.expression).clone(),
             );
             apply_source_info_context(&mut child, name, source_info);
             node.downstream.push(child);
@@ -1682,7 +1721,7 @@ fn to_node_inner(
     // 6. Subqueries in select — trace through scalar subqueries
     for (query, width) in query_expressions_in_scope(&select_expr) {
         for &sq_scope_id in &context.indexed(scope_id).subquery_scopes {
-            if context.scope(sq_scope_id).expression == *query {
+            if *context.scope(sq_scope_id).expression == *query {
                 for ordinal in 0..width {
                     if let Ok(child) = to_node_inner(
                         ColumnRef::Index(ordinal),
@@ -2010,18 +2049,22 @@ fn handle_set_operation(
             ColumnRef::Index(col_index)
         };
 
-        match to_node_inner(
-            branch_column,
-            context,
-            branch_scope_id,
-            dialect,
-            scope_name,
-            "",
-            "",
-            trim_selects,
-            ancestor_cte_scopes,
-            depth + 1,
-        ) {
+        // A flat UNION can have a deeply nested syntax tree. Check the native
+        // stack at each branch, but keep the depth budget for actual references.
+        match crate::guard::with_optimizer_stack(|| {
+            to_node_inner(
+                branch_column,
+                context,
+                branch_scope_id,
+                dialect,
+                scope_name,
+                "",
+                "",
+                trim_selects,
+                ancestor_cte_scopes,
+                depth,
+            )
+        }) {
             Ok(mut child) => {
                 child.set_branch = Some(set_branch_metadata(scope_expr, branch_ordinal));
                 node.downstream.push(child);
@@ -2137,11 +2180,21 @@ fn resolve_qualified_column(
     let (scope_id, table) = match table {
         SourceQualifier::Bound(name) => (scope_id, name),
         SourceQualifier::Written(identifier) => {
+            // At a lateral boundary the parent also contains the derived
+            // table itself and later siblings. Only earlier bindings are visible.
+            let mut visible = None;
             let owner =
                 std::iter::successors(Some(scope_id), |id| context.indexed(*id).correlation_parent)
                     .find_map(|id| {
-                        crate::scope::qualified_source_name(context.scope(id), identifier, dialect)
-                            .map(|name| (id, name))
+                        let scope = context.scope(id);
+                        let name = crate::scope::qualified_source_name(scope, identifier, dialect)
+                            .filter(|name| {
+                                visible.is_none_or(|sources: &HashMap<String, ScopeSourceInfo>| {
+                                    sources.contains_key(*name)
+                                })
+                            });
+                        visible = scope.is_lateral.then_some(&scope.lateral_sources);
+                        name.map(|name| (id, name))
                     });
             match owner {
                 Some(binding) => binding,
@@ -2166,7 +2219,7 @@ fn resolve_qualified_column(
         .get(table)
         .or_else(|| scope.sources.get(effective_table))
     {
-        match &source_info.expression {
+        match &*source_info.expression {
             Expression::Pivot(pivot) => {
                 if attach_pivot_dependencies(
                     node,
@@ -2207,7 +2260,7 @@ fn resolve_qualified_column(
         || {
             scope.cte_sources.contains_key(effective_table)
                 || all_cte_scopes.iter().any(|id| {
-                    matches!(&context.scope(*id).expression,
+                    matches!(&*context.scope(*id).expression,
                 Expression::Cte(cte) if cte.alias.name == effective_table)
                 })
         },
@@ -2217,7 +2270,7 @@ fn resolve_qualified_column(
         let binding = scope
             .sources
             .get(table)
-            .and_then(|source| match &source.expression {
+            .and_then(|source| match &*source.expression {
                 Expression::Cte(cte) => Some(&cte.alias),
                 _ => None,
             });
@@ -2230,7 +2283,7 @@ fn resolve_qualified_column(
                     .chain(all_cte_scopes)
                     .copied()
                     .find(|id| {
-                        matches!(&context.scope(*id).expression,
+                        matches!(&*context.scope(*id).expression,
                     Expression::Cte(cte) if cte.alias == *alias)
                     })
             })
@@ -2367,7 +2420,30 @@ fn derived_column<'a>(
     };
     let stored_names = conservative && dialect == Some(DialectType::Snowflake);
     output_name_position(aliases, name, dialect, stored_names)
+        .or_else(|| default_values_ordinal(source, aliases.len(), name, dialect))
         .map_or(ColumnRef::Name(name), ColumnRef::Index)
+}
+
+/// A star may have expanded a default VALUES heading (e.g. DuckDB col0).
+/// Trace the values at that ordinal unless a column alias replaced it.
+fn default_values_ordinal(
+    source: &Expression,
+    alias_count: usize,
+    name: &str,
+    dialect: Option<DialectType>,
+) -> Option<usize> {
+    let Expression::Values(values) = crate::scope::scope_query(source) else {
+        return None;
+    };
+    let (prefix, first) = crate::resolver::values_column_naming(dialect)?;
+    let heading = normalize_column_name(name, dialect);
+    let number = heading.strip_prefix(prefix)?.parse::<usize>().ok()?;
+    let index = number.checked_sub(first)?;
+    let width = values.expressions.first()?.expressions.len();
+    (index >= alias_count.max(values.column_aliases.len())
+        && index < width
+        && heading == format!("{prefix}{number}"))
+    .then_some(index)
 }
 
 fn attach_pivot_dependencies(
@@ -2921,7 +2997,7 @@ fn attach_pivot_input_column(
 /// `"alias"` → CTE expression, but `cte_sources` only contains `"my_cte"`.
 /// This function checks if `name` is such an alias and returns the CTE name.
 fn resolve_cte_alias(scope: &Scope, name: &str) -> Option<String> {
-    match &scope.sources.get(name)?.expression {
+    match &*scope.sources.get(name)?.expression {
         Expression::Cte(cte) => Some(cte.alias.name.clone()),
         _ => None,
     }
@@ -3021,7 +3097,7 @@ fn unique_virtual_source_for_column(
 fn virtual_source_output_columns(
     source_info: &ScopeSourceInfo,
 ) -> Box<dyn Iterator<Item = String> + '_> {
-    match &source_info.expression {
+    match &*source_info.expression {
         Expression::Unnest(unnest) => Box::new(unnest_output_columns(unnest)),
         Expression::Alias(alias) if matches!(&alias.this, Expression::Unnest(_)) => {
             Box::new(alias_output_columns(alias))
@@ -3059,7 +3135,7 @@ fn virtual_source_column_type(source_info: &ScopeSourceInfo, column: &str) -> Op
             .and_then(|index| types.get(index).cloned())
     };
 
-    match &source_info.expression {
+    match &*source_info.expression {
         Expression::Unnest(unnest) => find_type(
             unnest_output_columns(unnest).collect(),
             unnest_output_types(unnest),
@@ -3218,7 +3294,7 @@ pub(crate) fn relation_source_name(expr: &Expression) -> Option<String> {
 }
 
 fn source_names_from_from_join(scope: &Scope) -> Vec<String> {
-    let effective_expr = match &scope.expression {
+    let effective_expr = match &*scope.expression {
         Expression::Cte(cte) => &cte.this,
         expr => expr,
     };
@@ -3988,7 +4064,7 @@ fn find_child_scope(
     if scope.cte_sources.contains_key(source_name) {
         for &cte_scope_id in &indexed.cte_scopes {
             let cte_scope = context.scope(cte_scope_id);
-            if let Expression::Cte(cte) = &cte_scope.expression {
+            if let Expression::Cte(cte) = &*cte_scope.expression {
                 if cte.alias.name == source_name {
                     return Some(cte_scope_id);
                 }
@@ -4028,7 +4104,7 @@ fn find_child_scope_in(
     // First try the scope's own cte_scopes
     for &cte_scope_id in &indexed.cte_scopes {
         let cte_scope = context.scope(cte_scope_id);
-        if let Expression::Cte(cte) = &cte_scope.expression {
+        if let Expression::Cte(cte) = &*cte_scope.expression {
             if cte.alias.name == source_name {
                 return Some(cte_scope_id);
             }
@@ -4038,7 +4114,7 @@ fn find_child_scope_in(
     // Then search through all ancestor CTE scopes
     for &cte_scope_id in all_cte_scopes {
         let cte_scope = context.scope(cte_scope_id);
-        if let Expression::Cte(cte) = &cte_scope.expression {
+        if let Expression::Cte(cte) = &*cte_scope.expression {
             if cte.alias.name == source_name {
                 return Some(cte_scope_id);
             }
@@ -4121,7 +4197,7 @@ fn apply_source_info_context(
         source_info
             .lineage_name
             .clone()
-            .unwrap_or_else(|| match &source_info.expression {
+            .unwrap_or_else(|| match &*source_info.expression {
                 Expression::Table(table_ref) => table_name_from_table_ref(table_ref),
                 _ => source_key.to_string(),
             });
@@ -4149,7 +4225,7 @@ fn make_table_column_node_from_source(
             span: None,
             inferred_type,
         })),
-        source_info.expression.clone(),
+        (*source_info.expression).clone(),
     );
 
     apply_source_info_context(&mut node, source_key, source_info);

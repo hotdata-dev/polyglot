@@ -1022,6 +1022,150 @@ where
             | Expression::ArrayZip(_)
             | Expression::MapConcat(_)
             | Expression::JsonArray(_)
+            // hotdata fork: typed function nodes whose arguments a dialect
+            // transform must see already transformed (for example an
+            // `array_construct(...)` inside `array_size(...)`). The generated
+            // visitor walks every `Expression` field of these nodes.
+            | Expression::ArraySize(_)
+            | Expression::LastDay(_)
+            | Expression::Overlay(_)
+            | Expression::Round(_)
+            | Expression::ToDate(_)
+            | Expression::ToTimestamp(_)
+            | Expression::Time(_)
+            | Expression::DateFromUnixDate(_)
+            | Expression::UnixDate(_)
+            | Expression::UnixSeconds(_)
+            | Expression::UnixMillis(_)
+            | Expression::UnixMicros(_)
+            | Expression::UnixToTimeStr(_)
+            | Expression::TimeStrToDate(_)
+            | Expression::DateToDi(_)
+            | Expression::DiToDate(_)
+            | Expression::TsOrDiToDi(_)
+            | Expression::TsOrDsToDatetime(_)
+            | Expression::TsOrDsToTimestamp(_)
+            | Expression::YearOfWeek(_)
+            | Expression::YearOfWeekIso(_)
+            | Expression::NullIf(_)
+            | Expression::Nvl2(_)
+            | Expression::SumIf(_)
+            | Expression::ApproxPercentile(_)
+            | Expression::Percentile(_)
+            | Expression::BitwiseCount(_)
+            | Expression::NTile(_)
+            | Expression::FirstValue(_)
+            | Expression::LastValue(_)
+            | Expression::NthValue(_)
+            | Expression::PercentileCont(_)
+            | Expression::PercentileDisc(_)
+            | Expression::Contains(_)
+            | Expression::StartsWith(_)
+            | Expression::EndsWith(_)
+            | Expression::Position(_)
+            | Expression::Initcap(_)
+            | Expression::Ascii(_)
+            | Expression::Chr(_)
+            | Expression::CharFunc(_)
+            | Expression::Soundex(_)
+            | Expression::Levenshtein(_)
+            | Expression::ByteLength(_)
+            | Expression::Hex(_)
+            | Expression::LowerHex(_)
+            | Expression::Unicode(_)
+            | Expression::TruncFunc(_)
+            | Expression::Radians(_)
+            | Expression::Degrees(_)
+            | Expression::Sin(_)
+            | Expression::Cos(_)
+            | Expression::Tan(_)
+            | Expression::Asin(_)
+            | Expression::Acos(_)
+            | Expression::Atan(_)
+            | Expression::Atan2(_)
+            | Expression::IsNan(_)
+            | Expression::IsInf(_)
+            | Expression::DateFormat(_)
+            | Expression::FormatDate(_)
+            | Expression::Year(_)
+            | Expression::Month(_)
+            | Expression::Day(_)
+            | Expression::Hour(_)
+            | Expression::Minute(_)
+            | Expression::Second(_)
+            | Expression::DayOfWeek(_)
+            | Expression::DayOfWeekIso(_)
+            | Expression::DayOfMonth(_)
+            | Expression::DayOfYear(_)
+            | Expression::WeekOfYear(_)
+            | Expression::Quarter(_)
+            | Expression::AddMonths(_)
+            | Expression::MonthsBetween(_)
+            | Expression::NextDay(_)
+            | Expression::Epoch(_)
+            | Expression::EpochMs(_)
+            | Expression::FromUnixtime(_)
+            | Expression::UnixTimestamp(_)
+            | Expression::MakeDate(_)
+            | Expression::MakeTimestamp(_)
+            | Expression::TimestampTrunc(_)
+            | Expression::TimeStrToUnix(_)
+            | Expression::SHA(_)
+            | Expression::SHA1Digest(_)
+            | Expression::TimeToUnix(_)
+            | Expression::ArrayLength(_)
+            | Expression::Cardinality(_)
+            | Expression::ArrayAppend(_)
+            | Expression::ArrayPrepend(_)
+            | Expression::ArraySort(_)
+            | Expression::ArrayReverse(_)
+            | Expression::ArrayJoin(_)
+            | Expression::ArrayToString(_)
+            | Expression::ExplodeOuter(_)
+            | Expression::ArrayFilter(_)
+            | Expression::ArrayTransform(_)
+            | Expression::ArrayFlatten(_)
+            | Expression::ArrayCompact(_)
+            | Expression::ArrayUnion(_)
+            | Expression::ArrayRemove(_)
+            | Expression::Sequence(_)
+            | Expression::Generate(_)
+            | Expression::ExplodingGenerateSeries(_)
+            | Expression::ToArray(_)
+            | Expression::StarMap(_)
+            | Expression::StructExtract(_)
+            | Expression::MapFromEntries(_)
+            | Expression::MapKeys(_)
+            | Expression::MapValues(_)
+            | Expression::TransformKeys(_)
+            | Expression::TransformValues(_)
+            | Expression::JsonExtractPath(_)
+            | Expression::JsonValue(_)
+            | Expression::JsonArrayLength(_)
+            | Expression::JsonKeys(_)
+            | Expression::JsonType(_)
+            | Expression::JsonRemove(_)
+            | Expression::JsonMergePatch(_)
+            | Expression::JsonArrayAgg(_)
+            | Expression::JsonObjectAgg(_)
+            | Expression::Convert(_)
+            | Expression::Typeof(_)
+            | Expression::AnonymousAggFunc(_)
+            | Expression::CombinedAggFunc(_)
+            | Expression::Int64(_)
+            | Expression::StringFunc(_)
+            | Expression::Timestamp(_)
+            | Expression::JSONBContains(_)
+            | Expression::JSONBExtract(_)
+            | Expression::JSONBool(_)
+            | Expression::MD5NumberLower64(_)
+            | Expression::MD5NumberUpper64(_)
+            | Expression::DateStrToDate(_)
+            | Expression::DateToDateStr(_)
+            | Expression::Decode(_)
+            | Expression::NamedStruct(_)
+            | Expression::JsonSet(_)
+            | Expression::JsonInsert(_)
             | Expression::From(_) => true,
             _ => false,
         }
@@ -1155,14 +1299,7 @@ fn transform_with_recursive<F>(mut with: With, transform_fn: &F) -> Result<With>
 where
     F: Fn(Expression) -> Result<Expression>,
 {
-    with.ctes = with
-        .ctes
-        .into_iter()
-        .map(|mut cte| {
-            cte.this = transform_recursive(cte.this, transform_fn)?;
-            Ok(cte)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    transform_cte_bodies(&mut with, transform_fn)?;
     if let Some(search) = with.search.take() {
         with.search = Some(Box::new(transform_recursive(*search, transform_fn)?));
     }
@@ -1200,64 +1337,18 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-// A failed transform inside a CTE must leave its original body intact. Copy
-// and discard that backup iteratively: derived Clone and Drop recurse through
-// the entire nested query without passing through transform_recursive.
-fn transform_cte_bodies<F>(with: &mut With, transform_fn: &F)
+// hotdata fork: a failed transform inside a CTE body fails the transpile.
+// Upstream puts the untransformed body back, which leaves source-dialect SQL
+// in the output when one of polyglot's own transforms rejects a construct.
+fn transform_cte_bodies<F>(with: &mut With, transform_fn: &F) -> Result<()>
 where
     F: Fn(Expression) -> Result<Expression>,
 {
-    use crate::ast_children::for_each_child_mut;
-
-    enum Task {
-        Visit(Expression),
-        Restore(Expression),
-    }
-
     for cte in &mut with.ctes {
         let body = std::mem::replace(&mut cte.this, Expression::null());
-        let mut tasks = vec![Task::Visit(body)];
-        let mut originals = Vec::new();
-        let mut copies = Vec::new();
-        while let Some(task) = tasks.pop() {
-            match task {
-                Task::Visit(mut node) => {
-                    let start = tasks.len();
-                    for_each_child_mut(&mut node, |child| {
-                        tasks.push(Task::Visit(std::mem::replace(child, Expression::null())));
-                    });
-                    // Visit children in reverse so restoration pops in field order.
-                    tasks.push(Task::Restore(node));
-                    tasks[start..].rotate_right(1);
-                }
-                Task::Restore(mut node) => {
-                    let mut copy = node.clone();
-                    for_each_child_mut(&mut node, |child| {
-                        *child = originals.pop().expect("completed original child");
-                    });
-                    for_each_child_mut(&mut copy, |child| {
-                        *child = copies.pop().expect("completed backup child");
-                    });
-                    originals.push(node);
-                    copies.push(copy);
-                }
-            }
-        }
-        let original = originals.pop().expect("completed CTE body");
-        let backup = copies.pop().expect("completed CTE backup");
-        match transform_recursive(original, transform_fn) {
-            Ok(transformed) => {
-                cte.this = transformed;
-                let mut pending = vec![backup];
-                while let Some(mut node) = pending.pop() {
-                    for_each_child_mut(&mut node, |child| {
-                        pending.push(std::mem::replace(child, Expression::null()));
-                    });
-                }
-            }
-            Err(_) => cte.this = backup,
-        }
+        cte.this = transform_recursive(body, transform_fn)?;
     }
+    Ok(())
 }
 
 #[cfg(any(
@@ -1427,14 +1518,7 @@ where
 
             // Transform WITH (CTEs)
             if let Some(mut with) = select.with.take() {
-                with.ctes = with
-                    .ctes
-                    .into_iter()
-                    .map(|mut cte| {
-                        cte.this = transform_recursive(cte.this, transform_fn)?;
-                        Ok(cte)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                transform_cte_bodies(&mut with, transform_fn)?;
                 select.with = Some(with);
             }
 
@@ -1936,14 +2020,7 @@ where
                 u.order_by = Some(order);
             }
             if let Some(mut with) = u.with.take() {
-                with.ctes = with
-                    .ctes
-                    .into_iter()
-                    .map(|mut cte| {
-                        cte.this = transform_recursive(cte.this, transform_fn)?;
-                        Ok(cte)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                transform_cte_bodies(&mut with, transform_fn)?;
                 u.with = Some(with);
             }
             Expression::Union(u)
@@ -1970,14 +2047,7 @@ where
                 i.order_by = Some(order);
             }
             if let Some(mut with) = i.with.take() {
-                with.ctes = with
-                    .ctes
-                    .into_iter()
-                    .map(|mut cte| {
-                        cte.this = transform_recursive(cte.this, transform_fn)?;
-                        Ok(cte)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                transform_cte_bodies(&mut with, transform_fn)?;
                 i.with = Some(with);
             }
             Expression::Intersect(i)
@@ -2004,14 +2074,7 @@ where
                 e.order_by = Some(order);
             }
             if let Some(mut with) = e.with.take() {
-                with.ctes = with
-                    .ctes
-                    .into_iter()
-                    .map(|mut cte| {
-                        cte.this = transform_recursive(cte.this, transform_fn)?;
-                        Ok(cte)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                transform_cte_bodies(&mut with, transform_fn)?;
                 e.with = Some(with);
             }
             Expression::Except(e)
@@ -2611,927 +2674,6 @@ where
             f.this = transform_recursive(f.this, transform_fn)?;
             f.expression = transform_recursive(f.expression, transform_fn)?;
             Expression::ArrayPosition(f)
-        }
-
-        // Single-child typed variants a dialect arm may restructure: descend into
-        // `this` so the child is fully transformed (and normalized) first — e.g.
-        // `array_size(array_construct(1,2,3))` needs its inner `array_construct`
-        // lowered to `[1,2,3]` before the outer node is rewritten. (`Dot` is
-        // deliberately not here: descending into it generically regresses
-        // qualified references and CAST-to-struct types on other targets, so a
-        // dialect arm that needs it descends explicitly.)
-        Expression::ArraySize(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::ArraySize(f)
-        }
-        Expression::LastDay(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::LastDay(f)
-        }
-
-        // Typed function nodes: descend into every child expression so the
-        // inner expressions are transformed for the target before a dialect arm
-        // sees the outer node. Generated from the *Func struct shapes; each arm
-        // lists the struct's Expression-typed fields.
-        Expression::RegexpLike(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.pattern = transform_recursive(f.pattern, transform_fn)?;
-            f.flags = f
-                .flags
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::RegexpLike(f)
-        }
-        Expression::RegexpReplace(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.pattern = transform_recursive(f.pattern, transform_fn)?;
-            f.replacement = transform_recursive(f.replacement, transform_fn)?;
-            f.flags = f
-                .flags
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::RegexpReplace(f)
-        }
-        Expression::RegexpExtract(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.pattern = transform_recursive(f.pattern, transform_fn)?;
-            f.group = f
-                .group
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::RegexpExtract(f)
-        }
-        Expression::Overlay(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.replacement = transform_recursive(f.replacement, transform_fn)?;
-            f.from = transform_recursive(f.from, transform_fn)?;
-            f.length = f
-                .length
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Overlay(f)
-        }
-        Expression::Round(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.decimals = f
-                .decimals
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Round(f)
-        }
-        Expression::Greatest(mut f) => {
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::Greatest(f)
-        }
-        Expression::Least(mut f) => {
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::Least(f)
-        }
-        Expression::ToDate(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.format = f
-                .format
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::ToDate(f)
-        }
-        Expression::ToTimestamp(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.format = f
-                .format
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::ToTimestamp(f)
-        }
-        Expression::Time(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Time(f)
-        }
-        Expression::DateFromUnixDate(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DateFromUnixDate(f)
-        }
-        Expression::UnixDate(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::UnixDate(f)
-        }
-        Expression::UnixSeconds(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::UnixSeconds(f)
-        }
-        Expression::UnixMillis(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::UnixMillis(f)
-        }
-        Expression::UnixMicros(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::UnixMicros(f)
-        }
-        Expression::UnixToTimeStr(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::UnixToTimeStr(f)
-        }
-        Expression::TimeStrToDate(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::TimeStrToDate(f)
-        }
-        Expression::DateToDi(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DateToDi(f)
-        }
-        Expression::DiToDate(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DiToDate(f)
-        }
-        Expression::TsOrDiToDi(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::TsOrDiToDi(f)
-        }
-        Expression::TsOrDsToDatetime(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::TsOrDsToDatetime(f)
-        }
-        Expression::TsOrDsToTimestamp(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::TsOrDsToTimestamp(f)
-        }
-        Expression::YearOfWeek(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::YearOfWeek(f)
-        }
-        Expression::YearOfWeekIso(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::YearOfWeekIso(f)
-        }
-        Expression::NullIf(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::NullIf(f)
-        }
-        Expression::Nvl2(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.true_value = transform_recursive(f.true_value, transform_fn)?;
-            f.false_value = transform_recursive(f.false_value, transform_fn)?;
-            Expression::Nvl2(f)
-        }
-        Expression::SumIf(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.condition = transform_recursive(f.condition, transform_fn)?;
-            f.filter = f
-                .filter
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::SumIf(f)
-        }
-        Expression::ApproxPercentile(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.percentile = transform_recursive(f.percentile, transform_fn)?;
-            f.accuracy = f
-                .accuracy
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            f.filter = f
-                .filter
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::ApproxPercentile(f)
-        }
-        Expression::Percentile(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.percentile = transform_recursive(f.percentile, transform_fn)?;
-            f.filter = f
-                .filter
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Percentile(f)
-        }
-        Expression::BitwiseCount(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::BitwiseCount(f)
-        }
-        Expression::NTile(mut f) => {
-            f.num_buckets = f
-                .num_buckets
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::NTile(f)
-        }
-        Expression::Lead(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.offset = f
-                .offset
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            f.default = f
-                .default
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Lead(f)
-        }
-        Expression::Lag(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.offset = f
-                .offset
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            f.default = f
-                .default
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Lag(f)
-        }
-        Expression::FirstValue(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::FirstValue(f)
-        }
-        Expression::LastValue(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::LastValue(f)
-        }
-        Expression::NthValue(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.offset = transform_recursive(f.offset, transform_fn)?;
-            Expression::NthValue(f)
-        }
-        Expression::PercentileCont(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.percentile = transform_recursive(f.percentile, transform_fn)?;
-            f.filter = f
-                .filter
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::PercentileCont(f)
-        }
-        Expression::PercentileDisc(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.percentile = transform_recursive(f.percentile, transform_fn)?;
-            f.filter = f
-                .filter
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::PercentileDisc(f)
-        }
-        Expression::Contains(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::Contains(f)
-        }
-        Expression::StartsWith(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::StartsWith(f)
-        }
-        Expression::EndsWith(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::EndsWith(f)
-        }
-        Expression::Position(mut f) => {
-            f.substring = transform_recursive(f.substring, transform_fn)?;
-            f.string = transform_recursive(f.string, transform_fn)?;
-            f.start = f
-                .start
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Position(f)
-        }
-        Expression::Initcap(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Initcap(f)
-        }
-        Expression::Ascii(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Ascii(f)
-        }
-        Expression::Chr(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Chr(f)
-        }
-        Expression::CharFunc(mut f) => {
-            f.args = f
-                .args
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::CharFunc(f)
-        }
-        Expression::Soundex(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Soundex(f)
-        }
-        Expression::Levenshtein(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::Levenshtein(f)
-        }
-        Expression::ByteLength(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::ByteLength(f)
-        }
-        Expression::Hex(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Hex(f)
-        }
-        Expression::LowerHex(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::LowerHex(f)
-        }
-        Expression::Unicode(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Unicode(f)
-        }
-        Expression::TruncFunc(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.decimals = f
-                .decimals
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::TruncFunc(f)
-        }
-        Expression::Radians(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Radians(f)
-        }
-        Expression::Degrees(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Degrees(f)
-        }
-        Expression::Sin(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Sin(f)
-        }
-        Expression::Cos(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Cos(f)
-        }
-        Expression::Tan(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Tan(f)
-        }
-        Expression::Asin(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Asin(f)
-        }
-        Expression::Acos(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Acos(f)
-        }
-        Expression::Atan(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Atan(f)
-        }
-        Expression::Atan2(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::Atan2(f)
-        }
-        Expression::IsNan(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::IsNan(f)
-        }
-        Expression::IsInf(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::IsInf(f)
-        }
-        Expression::IntDiv(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::IntDiv(f)
-        }
-        Expression::DateFormat(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.format = transform_recursive(f.format, transform_fn)?;
-            Expression::DateFormat(f)
-        }
-        Expression::FormatDate(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.format = transform_recursive(f.format, transform_fn)?;
-            Expression::FormatDate(f)
-        }
-        Expression::Year(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Year(f)
-        }
-        Expression::Month(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Month(f)
-        }
-        Expression::Day(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Day(f)
-        }
-        Expression::Hour(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Hour(f)
-        }
-        Expression::Minute(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Minute(f)
-        }
-        Expression::Second(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Second(f)
-        }
-        Expression::DayOfWeek(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DayOfWeek(f)
-        }
-        Expression::DayOfWeekIso(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DayOfWeekIso(f)
-        }
-        Expression::DayOfMonth(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DayOfMonth(f)
-        }
-        Expression::DayOfYear(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DayOfYear(f)
-        }
-        Expression::WeekOfYear(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::WeekOfYear(f)
-        }
-        Expression::Quarter(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Quarter(f)
-        }
-        Expression::AddMonths(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::AddMonths(f)
-        }
-        Expression::MonthsBetween(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::MonthsBetween(f)
-        }
-        Expression::NextDay(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::NextDay(f)
-        }
-        Expression::Epoch(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Epoch(f)
-        }
-        Expression::EpochMs(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::EpochMs(f)
-        }
-        Expression::FromUnixtime(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.format = f
-                .format
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::FromUnixtime(f)
-        }
-        Expression::UnixTimestamp(mut f) => {
-            f.this = f
-                .this
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            f.format = f
-                .format
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::UnixTimestamp(f)
-        }
-        Expression::MakeDate(mut f) => {
-            f.year = transform_recursive(f.year, transform_fn)?;
-            f.month = transform_recursive(f.month, transform_fn)?;
-            f.day = transform_recursive(f.day, transform_fn)?;
-            Expression::MakeDate(f)
-        }
-        Expression::MakeTimestamp(mut f) => {
-            f.year = transform_recursive(f.year, transform_fn)?;
-            f.month = transform_recursive(f.month, transform_fn)?;
-            f.day = transform_recursive(f.day, transform_fn)?;
-            f.hour = transform_recursive(f.hour, transform_fn)?;
-            f.minute = transform_recursive(f.minute, transform_fn)?;
-            f.second = transform_recursive(f.second, transform_fn)?;
-            f.timezone = f
-                .timezone
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::MakeTimestamp(f)
-        }
-        Expression::TimestampTrunc(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::TimestampTrunc(f)
-        }
-        Expression::TimeStrToUnix(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::TimeStrToUnix(f)
-        }
-        Expression::SHA(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::SHA(f)
-        }
-        Expression::SHA1Digest(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::SHA1Digest(f)
-        }
-        Expression::TimeToUnix(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::TimeToUnix(f)
-        }
-        Expression::ArrayLength(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::ArrayLength(f)
-        }
-        Expression::Cardinality(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Cardinality(f)
-        }
-        Expression::ArrayAppend(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::ArrayAppend(f)
-        }
-        Expression::ArrayPrepend(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::ArrayPrepend(f)
-        }
-        Expression::ArrayConcat(mut f) => {
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::ArrayConcat(f)
-        }
-        Expression::ArraySort(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.comparator = f
-                .comparator
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::ArraySort(f)
-        }
-        Expression::ArrayReverse(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::ArrayReverse(f)
-        }
-        Expression::ArrayJoin(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.separator = transform_recursive(f.separator, transform_fn)?;
-            f.null_replacement = f
-                .null_replacement
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::ArrayJoin(f)
-        }
-        Expression::ArrayToString(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.separator = transform_recursive(f.separator, transform_fn)?;
-            f.null_replacement = f
-                .null_replacement
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::ArrayToString(f)
-        }
-        Expression::ExplodeOuter(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::ExplodeOuter(f)
-        }
-        Expression::ArrayFilter(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.filter = transform_recursive(f.filter, transform_fn)?;
-            Expression::ArrayFilter(f)
-        }
-        Expression::ArrayTransform(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.transform = transform_recursive(f.transform, transform_fn)?;
-            Expression::ArrayTransform(f)
-        }
-        Expression::ArrayFlatten(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::ArrayFlatten(f)
-        }
-        Expression::ArrayCompact(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::ArrayCompact(f)
-        }
-        Expression::ArrayIntersect(mut f) => {
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::ArrayIntersect(f)
-        }
-        Expression::ArrayUnion(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::ArrayUnion(f)
-        }
-        Expression::ArrayRemove(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::ArrayRemove(f)
-        }
-        Expression::ArrayZip(mut f) => {
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::ArrayZip(f)
-        }
-        Expression::Sequence(mut f) => {
-            f.start = transform_recursive(f.start, transform_fn)?;
-            f.stop = transform_recursive(f.stop, transform_fn)?;
-            f.step = f
-                .step
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Sequence(f)
-        }
-        Expression::Generate(mut f) => {
-            f.start = transform_recursive(f.start, transform_fn)?;
-            f.stop = transform_recursive(f.stop, transform_fn)?;
-            f.step = f
-                .step
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Generate(f)
-        }
-        Expression::ExplodingGenerateSeries(mut f) => {
-            f.start = transform_recursive(f.start, transform_fn)?;
-            f.stop = transform_recursive(f.stop, transform_fn)?;
-            f.step = f
-                .step
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::ExplodingGenerateSeries(f)
-        }
-        Expression::ToArray(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::ToArray(f)
-        }
-        Expression::StarMap(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::StarMap(f)
-        }
-        Expression::StructExtract(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::StructExtract(f)
-        }
-        Expression::MapFromEntries(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::MapFromEntries(f)
-        }
-        Expression::MapKeys(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::MapKeys(f)
-        }
-        Expression::MapValues(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::MapValues(f)
-        }
-        Expression::MapConcat(mut f) => {
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::MapConcat(f)
-        }
-        Expression::TransformKeys(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.transform = transform_recursive(f.transform, transform_fn)?;
-            Expression::TransformKeys(f)
-        }
-        Expression::TransformValues(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.transform = transform_recursive(f.transform, transform_fn)?;
-            Expression::TransformValues(f)
-        }
-        Expression::JsonExtractPath(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.paths = f
-                .paths
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::JsonExtractPath(f)
-        }
-        Expression::JsonArray(mut f) => {
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::JsonArray(f)
-        }
-        Expression::JsonQuery(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.path = transform_recursive(f.path, transform_fn)?;
-            Expression::JsonQuery(f)
-        }
-        Expression::JsonValue(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.path = transform_recursive(f.path, transform_fn)?;
-            Expression::JsonValue(f)
-        }
-        Expression::JsonArrayLength(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::JsonArrayLength(f)
-        }
-        Expression::JsonKeys(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::JsonKeys(f)
-        }
-        Expression::JsonType(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::JsonType(f)
-        }
-        Expression::JsonRemove(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.paths = f
-                .paths
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::JsonRemove(f)
-        }
-        Expression::JsonMergePatch(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::JsonMergePatch(f)
-        }
-        Expression::JsonArrayAgg(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.filter = f
-                .filter
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::JsonArrayAgg(f)
-        }
-        Expression::JsonObjectAgg(mut f) => {
-            f.key = transform_recursive(f.key, transform_fn)?;
-            f.value = transform_recursive(f.value, transform_fn)?;
-            f.filter = f
-                .filter
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::JsonObjectAgg(f)
-        }
-        Expression::Convert(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.style = f
-                .style
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Convert(f)
-        }
-        Expression::Typeof(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Typeof(f)
-        }
-        Expression::AnonymousAggFunc(mut f) => {
-            f.this = Box::new(transform_recursive(*f.this, transform_fn)?);
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::AnonymousAggFunc(f)
-        }
-        Expression::CombinedAggFunc(mut f) => {
-            f.this = Box::new(transform_recursive(*f.this, transform_fn)?);
-            f.expressions = f
-                .expressions
-                .into_iter()
-                .map(|e| transform_recursive(e, transform_fn))
-                .collect::<Result<Vec<_>>>()?;
-            Expression::CombinedAggFunc(f)
-        }
-        Expression::Int64(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::Int64(f)
-        }
-        Expression::StringFunc(mut f) => {
-            f.this = Box::new(transform_recursive(*f.this, transform_fn)?);
-            f.zone = f
-                .zone
-                .map(|e| transform_recursive(*e, transform_fn).map(Box::new))
-                .transpose()?;
-            Expression::StringFunc(f)
-        }
-        Expression::Timestamp(mut f) => {
-            f.this = f
-                .this
-                .map(|e| transform_recursive(*e, transform_fn).map(Box::new))
-                .transpose()?;
-            f.zone = f
-                .zone
-                .map(|e| transform_recursive(*e, transform_fn).map(Box::new))
-                .transpose()?;
-            Expression::Timestamp(f)
-        }
-        Expression::JSONBContains(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::JSONBContains(f)
-        }
-        Expression::JSONBExtract(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.expression = transform_recursive(f.expression, transform_fn)?;
-            Expression::JSONBExtract(f)
-        }
-        Expression::JSONBool(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::JSONBool(f)
-        }
-        Expression::MD5NumberLower64(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::MD5NumberLower64(f)
-        }
-        Expression::MD5NumberUpper64(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::MD5NumberUpper64(f)
-        }
-        Expression::DateStrToDate(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DateStrToDate(f)
-        }
-        Expression::DateToDateStr(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DateToDateStr(f)
-        }
-
-        Expression::Decode(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.search_results = f
-                .search_results
-                .into_iter()
-                .map(|(a, b)| {
-                    Ok((
-                        transform_recursive(a, transform_fn)?,
-                        transform_recursive(b, transform_fn)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            f.default = f
-                .default
-                .map(|e| transform_recursive(e, transform_fn))
-                .transpose()?;
-            Expression::Decode(f)
-        }
-        Expression::NamedStruct(mut f) => {
-            f.pairs = f
-                .pairs
-                .into_iter()
-                .map(|(a, b)| {
-                    Ok((
-                        transform_recursive(a, transform_fn)?,
-                        transform_recursive(b, transform_fn)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Expression::NamedStruct(f)
-        }
-        Expression::JsonSet(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.path_values = f
-                .path_values
-                .into_iter()
-                .map(|(a, b)| {
-                    Ok((
-                        transform_recursive(a, transform_fn)?,
-                        transform_recursive(b, transform_fn)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Expression::JsonSet(f)
-        }
-        Expression::JsonInsert(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            f.path_values = f
-                .path_values
-                .into_iter()
-                .map(|(a, b)| {
-                    Ok((
-                        transform_recursive(a, transform_fn)?,
-                        transform_recursive(b, transform_fn)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Expression::JsonInsert(f)
         }
 
         // Pass through leaf nodes unchanged
