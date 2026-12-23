@@ -38692,6 +38692,36 @@ impl Parser {
         )
     }
 
+    /// Whether an expression is visibly a text value: a plain string literal,
+    /// NULL, a column, or one of a few string functions over visibly text
+    /// arguments whose ClickHouse / MySQL forms count characters the same way.
+    /// Anything else (binary values, casts, other functions, aggregates,
+    /// windows, subqueries, too deep) is "not known to be text".
+    fn is_visibly_text(expr: &Expression, depth: usize) -> bool {
+        use crate::expressions::Literal;
+        if depth > 32 {
+            return false;
+        }
+        let text = |e: &Expression| Self::is_visibly_text(e, depth + 1);
+        let all = |es: &[Expression]| es.iter().all(text);
+        match expr {
+            Expression::Paren(p) => text(&p.this),
+            Expression::Literal(lit) => matches!(lit.as_ref(), Literal::String(_)),
+            Expression::Null(_) | Expression::Column(_) => true,
+            Expression::Concat(op) => text(&op.left) && text(&op.right),
+            Expression::LTrim(f) | Expression::RTrim(f) => text(&f.this),
+            // Only a whitespace trim: ClickHouse trims a character set byte by byte.
+            Expression::Trim(f) => f.characters.is_none() && text(&f.this),
+            Expression::Replace(f) => text(&f.this) && text(&f.old) && text(&f.new),
+            Expression::Function(f) => match f.name.to_ascii_uppercase().as_str() {
+                "CONCAT" | "REPLACE" => all(&f.args),
+                "TRIM" | "LTRIM" | "RTRIM" => f.args.len() == 1 && text(&f.args[0]),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Parse the subset of typed functions that are handled via function-registry metadata.
     fn try_parse_registry_typed_function(
         &mut self,
@@ -38972,7 +39002,27 @@ impl Parser {
                     )))))
                 } else {
                     self.expect(TokenType::RParen)?;
-                    Ok(Some(Expression::Length(Box::new(UnaryFunc::new(this)))))
+                    // `Length` prints as LENGTH, which counts bytes on ClickHouse and
+                    // the MySQL family. Record a CHAR_LENGTH / CHARACTER_LENGTH spelling
+                    // so the generator can keep it there and the call still counts
+                    // characters. Record it only when the source's CHAR_LENGTH is a
+                    // character count of a string (not an alias of a LENGTH that also
+                    // counts list elements or binary bytes) and the argument is visibly
+                    // text. Otherwise keep the previous output (LENGTH): a binary value's
+                    // MySQL CHAR_LENGTH counts bytes, and an unknown function may not
+                    // translate character for character.
+                    // Known limit: a binary column is taken as text.
+                    let mut func = UnaryFunc::new(this);
+                    if matches!(upper_name, "CHAR_LENGTH" | "CHARACTER_LENGTH")
+                        && self
+                            .config
+                            .dialect
+                            .is_some_and(|d| d.char_length_counts_characters())
+                        && Self::is_visibly_text(&func.this, 0)
+                    {
+                        func.original_name = Some(upper_name.to_string());
+                    }
+                    Ok(Some(Expression::Length(Box::new(func))))
                 }
             }
             (crate::function_registry::TypedParseKind::Unary, "LOWER") => {

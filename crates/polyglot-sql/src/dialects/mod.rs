@@ -299,6 +299,36 @@ impl DialectType {
         ) || (matches!(self, DialectType::DuckDB) && explicit_as)
     }
 
+    /// Whether `LENGTH(string)` counts bytes in this dialect (`LENGTH('é')` is 2).
+    /// These dialects count characters with `CHAR_LENGTH`. Elsewhere `LENGTH`
+    /// counts characters, which is what `Expression::Length` means.
+    pub(crate) const fn length_counts_bytes(self) -> bool {
+        matches!(
+            self,
+            DialectType::ClickHouse
+                | DialectType::MySQL
+                | DialectType::SingleStore
+                | DialectType::TiDB
+                | DialectType::Doris
+                | DialectType::StarRocks
+        )
+    }
+
+    /// Whether `CHAR_LENGTH` in this dialect is a character count of a string
+    /// only. Elsewhere (DuckDB, Snowflake, Spark, ...) it is an alias of a
+    /// `LENGTH` that also counts list elements or binary bytes, so it must not
+    /// become a character count on a target where `LENGTH` counts bytes.
+    pub(crate) const fn char_length_counts_characters(self) -> bool {
+        self.length_counts_bytes()
+            || matches!(
+                self,
+                DialectType::PostgreSQL
+                    | DialectType::Redshift
+                    | DialectType::BigQuery
+                    | DialectType::DataFusion
+            )
+    }
+
     /// Whether this dialect natively accepts DuckDB-style `ORDER BY ALL`
     /// (a bare `ALL` keyword meaning "every projected column, in order").
     /// Other targets need it rewritten to positional `ORDER BY 1, 2, ...`.

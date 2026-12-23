@@ -2853,11 +2853,15 @@ impl Generator {
             Expression::Upper(f) => self.generate_unary_func("UPPER", f),
             Expression::Lower(f) => self.generate_unary_func("LOWER", f),
             Expression::Length(f) => {
-                let name = match self.config.dialect {
-                    Some(DialectType::TSQL) | Some(DialectType::Fabric) => "LEN",
+                // `original_name` is set only for a CHAR_LENGTH / CHARACTER_LENGTH call
+                // over a visibly text value. Keep that spelling where LENGTH counts
+                // bytes, so it still counts characters.
+                let name = match (self.config.dialect, f.original_name.as_deref()) {
+                    (Some(DialectType::TSQL) | Some(DialectType::Fabric), _) => "LEN",
+                    (Some(d), Some(spelling)) if d.length_counts_bytes() => spelling,
                     _ => "LENGTH",
                 };
-                self.generate_unary_func(name, f)
+                self.generate_simple_func(name, &f.this)
             }
             Expression::Trim(f) => self.generate_trim(f),
             Expression::LTrim(f) => self.generate_simple_func("LTRIM", &f.this),
