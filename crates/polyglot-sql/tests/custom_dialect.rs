@@ -3,9 +3,13 @@
 //! These tests validate the `CustomDialectBuilder` API, the global custom dialect
 //! registry, and name-based dialect lookup and transpilation.
 
-use polyglot_sql::dialects::{CustomDialectBuilder, Dialect, DialectType};
+use polyglot_sql::dialects::{transform_recursive, CustomDialectBuilder, Dialect, DialectType};
+use polyglot_sql::expressions::Expression;
 use polyglot_sql::generator::NormalizeFunctions;
-use polyglot_sql::{generate_by_name, parse_by_name, transpile_by_name, unregister_custom_dialect};
+use polyglot_sql::{
+    generate_by_name, parse_by_name, transpile_by_name, transpile_with_by_name,
+    unregister_custom_dialect, TranspileOptions,
+};
 
 /// Helper to ensure cleanup after each test, even on panic.
 struct DialectGuard(&'static str);
@@ -270,4 +274,139 @@ fn test_custom_dialect_inherits_base_parsing() {
     // BigQuery uses backtick identifiers — parsing should work
     let exprs = d.parse("SELECT `my_column` FROM `my_table`").unwrap();
     assert_eq!(exprs.len(), 1);
+}
+
+/// Registers a dialect whose transform rejects `FAIL_ME(...)` and an ORDER BY
+/// item on `fail_wrapper`, and runs a default-options transpile on `NESTED()`.
+fn register_rejecting_dialect(name: &str) {
+    let this_dialect = name.to_string();
+    CustomDialectBuilder::new(name)
+        .based_on(DialectType::PostgreSQL)
+        .transform_fn(move |expr| {
+            let reject = |what: &str| {
+                Err(polyglot_sql::Error::unsupported(
+                    what,
+                    "test_propagate_errors",
+                ))
+            };
+            match &expr {
+                Expression::Function(f) if f.name.eq_ignore_ascii_case("FAIL_ME") => {
+                    reject("FAIL_ME")
+                }
+                Expression::Function(f) if f.name.eq_ignore_ascii_case("NESTED") => {
+                    transpile_by_name("SELECT 1", "generic", "generic")?;
+                    Ok(expr)
+                }
+                Expression::Function(f) if f.name.eq_ignore_ascii_case("NESTED_ENABLED") => {
+                    let mut opts = TranspileOptions::default();
+                    opts.propagate_transform_errors = true;
+                    let sql = "SELECT x FROM t ORDER BY FAIL_ME(x)";
+                    assert!(transpile_with_by_name(sql, "postgresql", &this_dialect, &opts).is_err());
+                    Ok(expr)
+                }
+                Expression::Function(f) if f.name.eq_ignore_ascii_case("PANIC_ME") => {
+                    panic!("PANIC_ME")
+                }
+                Expression::Ordered(o)
+                    if matches!(&o.this, Expression::Column(c) if c.name.name == "fail_wrapper") =>
+                {
+                    reject("ordered wrapper")
+                }
+                _ => Ok(expr),
+            }
+        })
+        .register()
+        .unwrap();
+}
+
+const REJECTED_IN_FALLBACK_SITES: &[&str] = &[
+    "WITH c AS (SELECT FAIL_ME(x) FROM t) SELECT * FROM c",
+    "SELECT x FROM t ORDER BY FAIL_ME(x)",
+    "SELECT x FROM t ORDER BY fail_wrapper",
+    "SELECT x FROM a UNION SELECT x FROM b ORDER BY FAIL_ME(x)",
+    "SELECT x FROM a INTERSECT SELECT x FROM b ORDER BY FAIL_ME(x)",
+    "SELECT x FROM a EXCEPT SELECT x FROM b ORDER BY FAIL_ME(x)",
+    "SELECT SUM(x) OVER w FROM t WINDOW w AS (ORDER BY FAIL_ME(x))",
+    "SELECT STRING_AGG(x, ',' ORDER BY FAIL_ME(x)) FROM t",
+    "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY FAIL_ME(x)) FROM t",
+    "SELECT CASE WHEN FAIL_ME(x) THEN 1 END FROM t",
+    "SELECT CASE WHEN x THEN FAIL_ME(x) END FROM t",
+    "UPDATE t SET x = FAIL_ME(y)",
+    "DELETE FROM t ORDER BY FAIL_ME(x)",
+];
+
+#[test]
+fn test_custom_dialect_transform_errors_fall_back_by_default() {
+    let _guard = DialectGuard("test_errors_default");
+    register_rejecting_dialect("test_errors_default");
+
+    for sql in REJECTED_IN_FALLBACK_SITES {
+        let out = transpile_by_name(sql, "postgresql", "test_errors_default")
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(out[0], *sql);
+    }
+}
+
+#[test]
+fn test_custom_dialect_transform_errors_propagate_when_enabled() {
+    let _guard = DialectGuard("test_errors_propagate");
+    register_rejecting_dialect("test_errors_propagate");
+    let mut opts = TranspileOptions::default();
+    opts.propagate_transform_errors = true;
+
+    for sql in REJECTED_IN_FALLBACK_SITES {
+        let err = transpile_with_by_name(sql, "postgresql", "test_errors_propagate", &opts)
+            .expect_err(sql)
+            .to_string();
+        assert!(
+            err.contains("FAIL_ME") || err.contains("ordered wrapper"),
+            "{sql}: {err}"
+        );
+    }
+
+    // A nested default-options transpile inside the transform does not turn
+    // propagation off for the outer one.
+    let sql = "SELECT NESTED() FROM t ORDER BY FAIL_ME(x)";
+    assert!(transpile_with_by_name(sql, "postgresql", "test_errors_propagate", &opts).is_err());
+
+    // The setting ends with each transpile. A direct transform_recursive
+    // call outside any transpile must keep the rejected subtree.
+    let direct_call_falls_back = || {
+        let expr = parse_by_name("SELECT x FROM t ORDER BY FAIL_ME(x)", "postgresql")
+            .unwrap()
+            .remove(0);
+        transform_recursive(expr, &|node| match &node {
+            Expression::Function(f) if f.name.eq_ignore_ascii_case("FAIL_ME") => Err(
+                polyglot_sql::Error::unsupported("FAIL_ME", "test_propagate_errors"),
+            ),
+            _ => Ok(node),
+        })
+        .is_ok()
+    };
+    let run = |sql: &str, opts: &TranspileOptions| {
+        transpile_with_by_name(sql, "postgresql", "test_errors_propagate", opts)
+    };
+    assert!(direct_call_falls_back());
+
+    // (a) After an enabled transpile that returned an error.
+    assert!(run(REJECTED_IN_FALLBACK_SITES[0], &opts).is_err());
+    assert!(direct_call_falls_back(), "after an error");
+
+    // (b) After an enabled transpile that succeeded.
+    assert!(run("SELECT x FROM t", &opts).is_ok());
+    assert!(direct_call_falls_back(), "after a success");
+
+    // (c) After an enabled transpile whose transform panicked.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run("SELECT PANIC_ME() FROM t", &opts)
+    }));
+    assert!(panicked.is_err());
+    assert!(direct_call_falls_back(), "after a panic");
+
+    // (d) An enabled transpile nested in a disabled one: the inner one errors
+    // (asserted in the transform), the outer one still keeps the subtree.
+    let sql = "SELECT NESTED_ENABLED() FROM t ORDER BY FAIL_ME(x)";
+    let out = run(sql, &TranspileOptions::default()).unwrap();
+    assert_eq!(out[0], sql);
+    assert!(direct_call_falls_back(), "after a nested transpile");
 }

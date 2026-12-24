@@ -865,6 +865,63 @@ fn expand_select_order_by_all(
     Ok(sel)
 }
 
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+thread_local! {
+    static PROPAGATE_TRANSFORM_ERRORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the running transpile set [`TranspileOptions::propagate_transform_errors`].
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+fn propagate_transform_errors() -> bool {
+    PROPAGATE_TRANSFORM_ERRORS.with(|flag| flag.get())
+}
+
+/// Sets [`PROPAGATE_TRANSFORM_ERRORS`] for one transpile and restores the
+/// previous value on drop, so nested transpiles each see their own options.
+#[cfg(feature = "transpile")]
+struct PropagateTransformErrorsScope(bool);
+
+#[cfg(feature = "transpile")]
+impl PropagateTransformErrorsScope {
+    fn enter(on: bool) -> Self {
+        Self(PROPAGATE_TRANSFORM_ERRORS.with(|flag| flag.replace(on)))
+    }
+}
+
+#[cfg(feature = "transpile")]
+impl Drop for PropagateTransformErrorsScope {
+    fn drop(&mut self) {
+        PROPAGATE_TRANSFORM_ERRORS.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Keeps `original` when a child transform fails, unless the running transpile
+/// set [`TranspileOptions::propagate_transform_errors`]. The flag is ambient: it
+/// also applies to `transform_recursive` calls made from a transform callback
+/// during that transpile. Outside a transpile it is always off.
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+fn transform_or_keep(result: Result<Expression>, original: Expression) -> Result<Expression> {
+    match result {
+        Err(e) if propagate_transform_errors() => Err(e),
+        result => Ok(result.unwrap_or(original)),
+    }
+}
+
 /// Applies a dialect transform bottom-up through selected syntax children.
 ///
 /// The public entrypoint uses an explicit task stack for the recursion-heavy shapes
@@ -1329,9 +1386,11 @@ where
         .into_iter()
         .map(|mut ordered| {
             let original = ordered.this.clone();
-            ordered.this = transform_recursive(ordered.this, transform_fn).unwrap_or(original);
+            ordered.this =
+                transform_or_keep(transform_recursive(ordered.this, transform_fn), original)?;
             match transform_fn(Expression::Ordered(Box::new(ordered.clone()))) {
                 Ok(Expression::Ordered(transformed)) => Ok(*transformed),
+                Err(e) if propagate_transform_errors() => Err(e),
                 Ok(_) | Err(_) => Ok(ordered),
             }
         })
@@ -1348,7 +1407,8 @@ where
 // A failed transform inside a CTE must leave its original body intact. Copy
 // and discard that backup iteratively: derived Clone and Drop recurse through
 // the entire nested query without passing through transform_recursive.
-fn transform_cte_bodies<F>(with: &mut With, transform_fn: &F)
+// A transpile that propagates transform errors needs no backup.
+fn transform_cte_bodies<F>(with: &mut With, transform_fn: &F) -> Result<()>
 where
     F: Fn(Expression) -> Result<Expression>,
 {
@@ -1361,6 +1421,10 @@ where
 
     for cte in &mut with.ctes {
         let body = std::mem::replace(&mut cte.this, Expression::null());
+        if propagate_transform_errors() {
+            cte.this = transform_recursive(body, transform_fn)?;
+            continue;
+        }
         let mut tasks = vec![Task::Visit(body)];
         let mut originals = Vec::new();
         let mut copies = Vec::new();
@@ -1403,6 +1467,7 @@ where
             Err(_) => cte.this = backup,
         }
     }
+    Ok(())
 }
 
 #[cfg(any(
@@ -1572,7 +1637,7 @@ where
 
             // Transform WITH (CTEs)
             if let Some(mut with) = select.with.take() {
-                transform_cte_bodies(&mut with, transform_fn);
+                transform_cte_bodies(&mut with, transform_fn)?;
                 select.with = Some(with);
             }
 
@@ -1584,14 +1649,16 @@ where
                     .map(|o| {
                         let mut o = o;
                         let original = o.this.clone();
-                        o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                        o.this =
+                            transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                         // Also apply transform to the Ordered wrapper itself (for NULLS FIRST etc.)
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
-                            Ok(Expression::Ordered(transformed)) => *transformed,
-                            Ok(_) | Err(_) => o,
+                            Ok(Expression::Ordered(transformed)) => Ok(*transformed),
+                            Err(e) if propagate_transform_errors() => Err(e),
+                            Ok(_) | Err(_) => Ok(o),
                         }
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 select.order_by = Some(order);
             }
 
@@ -1603,13 +1670,17 @@ where
                         .map(|o| {
                             let mut o = o;
                             let original = o.this.clone();
-                            o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                            o.this = transform_or_keep(
+                                transform_recursive(o.this, transform_fn),
+                                original,
+                            )?;
                             match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
-                                Ok(Expression::Ordered(transformed)) => *transformed,
-                                Ok(_) | Err(_) => o,
+                                Ok(Expression::Ordered(transformed)) => Ok(*transformed),
+                                Err(e) if propagate_transform_errors() => Err(e),
+                                Ok(_) | Err(_) => Ok(o),
                             }
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>>>()?;
                 }
             }
 
@@ -1976,11 +2047,13 @@ where
                 .whens
                 .into_iter()
                 .map(|(cond, then)| {
-                    let new_cond = transform_recursive(cond.clone(), transform_fn).unwrap_or(cond);
-                    let new_then = transform_recursive(then.clone(), transform_fn).unwrap_or(then);
-                    (new_cond, new_then)
+                    let new_cond =
+                        transform_or_keep(transform_recursive(cond.clone(), transform_fn), cond)?;
+                    let new_then =
+                        transform_or_keep(transform_recursive(then.clone(), transform_fn), then)?;
+                    Ok((new_cond, new_then))
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             if let Some(else_expr) = c.else_ {
                 c.else_ = Some(transform_recursive(else_expr, transform_fn)?);
             }
@@ -2060,17 +2133,19 @@ where
                     .map(|o| {
                         let mut o = o;
                         let original = o.this.clone();
-                        o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                        o.this =
+                            transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
-                            Ok(Expression::Ordered(transformed)) => *transformed,
-                            Ok(_) | Err(_) => o,
+                            Ok(Expression::Ordered(transformed)) => Ok(*transformed),
+                            Err(e) if propagate_transform_errors() => Err(e),
+                            Ok(_) | Err(_) => Ok(o),
                         }
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 u.order_by = Some(order);
             }
             if let Some(mut with) = u.with.take() {
-                transform_cte_bodies(&mut with, transform_fn);
+                transform_cte_bodies(&mut with, transform_fn)?;
                 u.with = Some(with);
             }
             Expression::Union(u)
@@ -2087,17 +2162,19 @@ where
                     .map(|o| {
                         let mut o = o;
                         let original = o.this.clone();
-                        o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                        o.this =
+                            transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
-                            Ok(Expression::Ordered(transformed)) => *transformed,
-                            Ok(_) | Err(_) => o,
+                            Ok(Expression::Ordered(transformed)) => Ok(*transformed),
+                            Err(e) if propagate_transform_errors() => Err(e),
+                            Ok(_) | Err(_) => Ok(o),
                         }
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 i.order_by = Some(order);
             }
             if let Some(mut with) = i.with.take() {
-                transform_cte_bodies(&mut with, transform_fn);
+                transform_cte_bodies(&mut with, transform_fn)?;
                 i.with = Some(with);
             }
             Expression::Intersect(i)
@@ -2114,17 +2191,19 @@ where
                     .map(|o| {
                         let mut o = o;
                         let original = o.this.clone();
-                        o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                        o.this =
+                            transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
-                            Ok(Expression::Ordered(transformed)) => *transformed,
-                            Ok(_) | Err(_) => o,
+                            Ok(Expression::Ordered(transformed)) => Ok(*transformed),
+                            Err(e) if propagate_transform_errors() => Err(e),
+                            Ok(_) | Err(_) => Ok(o),
                         }
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 e.order_by = Some(order);
             }
             if let Some(mut with) = e.with.take() {
-                transform_cte_bodies(&mut with, transform_fn);
+                transform_cte_bodies(&mut with, transform_fn)?;
                 e.with = Some(with);
             }
             Expression::Except(e)
@@ -2178,10 +2257,11 @@ where
                 .set
                 .into_iter()
                 .map(|(id, val)| {
-                    let new_val = transform_recursive(val.clone(), transform_fn).unwrap_or(val);
-                    (id, new_val)
+                    let new_val =
+                        transform_or_keep(transform_recursive(val.clone(), transform_fn), val)?;
+                    Ok((id, new_val))
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             upd.assignments = upd
                 .assignments
                 .into_iter()
@@ -2265,7 +2345,7 @@ where
 
         // ===== CTE expressions =====
         Expression::With(mut w) => {
-            transform_cte_bodies(&mut w, transform_fn);
+            transform_cte_bodies(&mut w, transform_fn)?;
             Expression::With(w)
         }
         Expression::Cte(mut c) => {
@@ -2368,10 +2448,13 @@ where
                         .into_iter()
                         .map(|mut ordered| {
                             let original = ordered.this.clone();
-                            ordered.this =
-                                transform_recursive(ordered.this, transform_fn).unwrap_or(original);
+                            ordered.this = transform_or_keep(
+                                transform_recursive(ordered.this, transform_fn),
+                                original,
+                            )?;
                             match transform_fn(Expression::Ordered(Box::new(ordered.clone()))) {
                                 Ok(Expression::Ordered(transformed)) => Ok(*transformed),
+                                Err(e) if propagate_transform_errors() => Err(e),
                                 Ok(_) | Err(_) => Ok(ordered),
                             }
                         })
@@ -2637,13 +2720,15 @@ where
                 .into_iter()
                 .map(|mut o| {
                     let original = o.this.clone();
-                    o.this = transform_recursive(o.this, transform_fn).unwrap_or(original);
+                    o.this =
+                        transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                     match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
-                        Ok(Expression::Ordered(transformed)) => *transformed,
-                        Ok(_) | Err(_) => o,
+                        Ok(Expression::Ordered(transformed)) => Ok(*transformed),
+                        Err(e) if propagate_transform_errors() => Err(e),
+                        Ok(_) | Err(_) => Ok(o),
                     }
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             Expression::WithinGroup(wg)
         }
 
@@ -3189,6 +3274,16 @@ pub struct TranspileOptions {
     pub max_unsupported: usize,
     /// Complexity guard limits used while parsing, transforming, and generating.
     pub complexity_guard: ComplexityGuardOptions,
+    /// Return a dialect transform's error raised inside a CTE body, an ORDER BY
+    /// item, a CASE branch or an UPDATE SET value, instead of keeping that
+    /// subtree untransformed. Default `false`.
+    ///
+    /// The setting is ambient for the duration of the transpile: any
+    /// [`transform_recursive`] or [`Dialect::transform`] call made from a
+    /// transform callback during that transpile inherits it, so a custom
+    /// dialect transform that walks a subtree with `transform_recursive` gets
+    /// the error too. Calls made outside a transpile always keep the subtree.
+    pub propagate_transform_errors: bool,
 }
 
 #[cfg(feature = "transpile")]
@@ -3199,6 +3294,7 @@ impl Default for TranspileOptions {
             unsupported_level: UnsupportedLevel::Warn,
             max_unsupported: 3,
             complexity_guard: ComplexityGuardOptions::default(),
+            propagate_transform_errors: false,
         }
     }
 }
@@ -3973,6 +4069,7 @@ impl Dialect {
         // A closure keeps this signature free of `semantic`-gated types.
         annotate: Option<&dyn Fn(&mut Expression)>,
     ) -> Result<Vec<String>> {
+        let _propagate = PropagateTransformErrorsScope::enter(opts.propagate_transform_errors);
         let mut effective_opts = opts.clone();
         effective_opts.complexity_guard =
             self.default_transpile_complexity_guard(target_dialect, opts.complexity_guard);
