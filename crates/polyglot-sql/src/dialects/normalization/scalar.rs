@@ -7670,6 +7670,17 @@ pub(super) fn rewrite(
                                     inferred_type: None,
                                 })));
                             }
+                            // Snowflake ARRAY_CONTAINS(value, array) takes the value first;
+                            // other dialects take the array first. A first argument that is
+                            // an array literal is not Snowflake's signature: leave it alone.
+                            let mut f = f;
+                            if matches!(source, DialectType::Snowflake)
+                                && !matches!(target, DialectType::Snowflake)
+                                && f.name.eq_ignore_ascii_case("ARRAY_CONTAINS")
+                                && !is_array_literal(&f.args[0])
+                            {
+                                f.args.swap(0, 1);
+                            }
                             match target {
                                 DialectType::PostgreSQL | DialectType::Redshift => {
                                     // CASE WHEN needle IS NULL THEN NULL ELSE COALESCE(needle = ANY(arr), FALSE) END
@@ -18556,4 +18567,16 @@ fn sqlite_date_difference(unit: &str, start: Expression, end: Expression) -> Res
         index(end)?,
         index(start)?,
     )))))
+}
+
+/// True for an array literal or constructor, also inside parentheses.
+fn is_array_literal(expr: &Expression) -> bool {
+    match expr {
+        Expression::Paren(p) => is_array_literal(&p.this),
+        Expression::Array(_) | Expression::ArrayFunc(_) => true,
+        Expression::Function(f) => {
+            f.name.eq_ignore_ascii_case("ARRAY_CONSTRUCT") || f.name.eq_ignore_ascii_case("ARRAY")
+        }
+        _ => false,
+    }
 }

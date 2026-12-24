@@ -11620,6 +11620,77 @@ mod tests {
     }
 
     #[test]
+    fn test_array_contains_snowflake_swaps_arguments() {
+        // Snowflake ARRAY_CONTAINS(value, array); these targets take the array first.
+        let dialect = Dialect::get(DialectType::Snowflake);
+        let cases = [
+            (
+                DialectType::DataFusion,
+                "SELECT array_contains(arr, x) FROM t",
+            ),
+            (
+                DialectType::PostgreSQL,
+                "SELECT CASE WHEN x IS NULL THEN NULL ELSE COALESCE(x = ANY(arr), FALSE) END FROM t",
+            ),
+            (DialectType::Spark, "SELECT ARRAY_CONTAINS(arr, x) FROM t"),
+            (DialectType::Trino, "SELECT CONTAINS(arr, x) FROM t"),
+        ];
+        for (target, expected) in cases {
+            let result = dialect
+                .transpile("SELECT ARRAY_CONTAINS(x, arr) FROM t", target)
+                .unwrap();
+            assert_eq!(result[0], expected, "{target:?}");
+        }
+        let result = dialect
+            .transpile(
+                "SELECT ARRAY_CONTAINS(2, ARRAY_CONSTRUCT(1, 2))",
+                DialectType::DataFusion,
+            )
+            .unwrap();
+        assert_eq!(result[0], "SELECT array_contains([1, 2], 2)");
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_not_swapped() {
+        let dialect = Dialect::get(DialectType::Snowflake);
+        let cases = [
+            // First argument is already an array: not Snowflake's signature.
+            (
+                "SELECT ARRAY_CONTAINS([1, 2], 1)",
+                DialectType::DataFusion,
+                "SELECT array_contains([1, 2], 1)",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS((ARRAY_CONSTRUCT(1, 2)), 1)",
+                DialectType::DataFusion,
+                "SELECT array_contains(([1, 2]), 1)",
+            ),
+            // LIST_CONTAINS already takes the array first.
+            (
+                "SELECT LIST_CONTAINS(arr, 1) FROM t",
+                DialectType::DataFusion,
+                "SELECT array_contains(arr, 1) FROM t",
+            ),
+            // Same-dialect round trip.
+            (
+                "SELECT ARRAY_CONTAINS(x, arr) FROM t",
+                DialectType::Snowflake,
+                "SELECT ARRAY_CONTAINS(x, arr) FROM t",
+            ),
+            // DuckDB keeps its existing NULL-aware form.
+            (
+                "SELECT ARRAY_CONTAINS(x, arr) FROM t",
+                DialectType::DuckDB,
+                "SELECT CASE WHEN x IS NULL THEN NULLIF(ARRAY_LENGTH(arr) <> LIST_COUNT(arr), FALSE) ELSE ARRAY_CONTAINS(arr, x) END FROM t",
+            ),
+        ];
+        for (sql, target, expected) in cases {
+            let result = dialect.transpile(sql, target).unwrap();
+            assert_eq!(result[0], expected, "{sql} -> {target:?}");
+        }
+    }
+
+    #[test]
     fn test_array_distinct_snowflake_to_duckdb() {
         let dialect = Dialect::get(DialectType::Snowflake);
         let result = dialect
