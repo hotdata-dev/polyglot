@@ -3792,7 +3792,32 @@ impl Dialect {
         target: T,
         opts: TranspileOptions,
     ) -> Result<Vec<String>> {
-        target.with_dialect(|td| self.transpile_inner(sql, td, &opts))
+        target.with_dialect(|td| self.transpile_inner(sql, td, &opts, None))
+    }
+
+    /// Transpile with a schema for **type-aware rewrites**. Column types from
+    /// `schema` are inferred onto the AST (via `annotate_types`) before the
+    /// target transform, so rewrites that depend on a column's type can fire on
+    /// bare column references, not only on literals and explicit casts. For
+    /// example, PostgreSQL -> T-SQL `CAST(float_col AS INT)` needs a `ROUND(.., 0)`
+    /// to keep PostgreSQL's rounding semantics, which is only known to apply when
+    /// `float_col` is a float. Requires the `semantic` feature.
+    ///
+    /// Best-effort: types are inferred once on the source AST, so a later rewrite
+    /// that rebuilds a node (e.g. DuckDB `IF` -> `CASE`) may drop its type, and the
+    /// annotator's fallback for unknown functions copies the first argument's type.
+    #[cfg(all(feature = "transpile", feature = "semantic"))]
+    pub fn transpile_with_schema<T: TranspileTarget>(
+        &self,
+        sql: &str,
+        target: T,
+        opts: TranspileOptions,
+        schema: &dyn crate::schema::Schema,
+    ) -> Result<Vec<String>> {
+        let source = self.dialect_type;
+        let annotate =
+            |e: &mut Expression| crate::optimizer::annotate_types(e, Some(schema), Some(source));
+        target.with_dialect(|td| self.transpile_inner(sql, td, &opts, Some(&annotate)))
     }
 
     #[cfg(feature = "transpile")]
@@ -3801,6 +3826,9 @@ impl Dialect {
         sql: &str,
         target_dialect: &Dialect,
         opts: &TranspileOptions,
+        // Optional per-statement type annotation (schema-aware transpilation).
+        // A closure keeps this signature free of `semantic`-gated types.
+        annotate: Option<&dyn Fn(&mut Expression)>,
     ) -> Result<Vec<String>> {
         let mut effective_opts = opts.clone();
         effective_opts.complexity_guard =
@@ -3833,6 +3861,18 @@ impl Dialect {
             .into_iter()
             .map(|expr| {
                 let expr = if track { normalization::sqlite_placeholder_indices(expr)? } else { expr };
+                // Schema-aware transpilation: annotate column types once, right
+                // after parsing, so the prepare passes below and the source and
+                // target transforms all see `inferred_type` (e.g. the DuckDB ->
+                // BigQuery date truncation, the PostgreSQL float-to-int CAST rounding).
+                let expr = match annotate {
+                    Some(annotate) => {
+                        let mut e = expr;
+                        annotate(&mut e);
+                        e
+                    }
+                    None => expr,
+                };
                 // Reject unsupported source semantics before normalization can
                 // erase them. This AST-only pass shares conversion decisions with
                 // the generator and never renders throwaway SQL.
