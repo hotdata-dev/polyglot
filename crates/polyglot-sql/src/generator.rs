@@ -35925,7 +35925,12 @@ impl Generator {
             | Some(DialectType::Hive) => "SEQUENCE",
             _ => "GENERATE_SERIES",
         };
-        self.write_keyword(fn_name);
+        // DataFusion's table function names are case-sensitive.
+        if matches!(self.config.dialect, Some(DialectType::DataFusion)) {
+            self.write("generate_series");
+        } else {
+            self.write_keyword(fn_name);
+        }
         self.write("(");
         let mut first = true;
         if let Some(start) = &e.start {

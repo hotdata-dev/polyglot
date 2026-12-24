@@ -1864,6 +1864,86 @@ pub(super) fn rewrite(
     Ok(RewriteOutcome::Rewritten(expression))
 }
 
+/// PostgreSQL GENERATE_SERIES -> DataFusion for integer series that are FROM or
+/// select-list items, named as PostgreSQL names them. The scalar form returns an
+/// array, so it is wrapped in UNNEST. Other calls are left to GenerateSeriesConvert.
+pub(super) fn datafusion_integer_series(mut node: Expression) -> Result<Expression> {
+    let Expression::Select(select) = &mut node else {
+        return Ok(node);
+    };
+    let (items, from) = (&mut select.expressions, &mut select.from);
+    // Unaliased calls are named generate_series: skip duplicate names.
+    let is_call = |e: &&Expression| matches!(e, Expression::Function(f) if f.name.eq_ignore_ascii_case("GENERATE_SERIES"));
+    if items.iter().filter(is_call).nth(1).is_some() {
+        return Ok(node);
+    }
+    let projection = items.iter_mut().map(|item| (item, false));
+    let from = from.iter_mut().flat_map(|f| &mut f.expressions);
+    for (item, in_from) in projection.chain(from.map(|item| (item, true))) {
+        if integer_series(item).is_some() {
+            *item = std::mem::replace(item, Expression::Null(Null)).alias("generate_series");
+        }
+        let Expression::Alias(alias) = item else {
+            continue;
+        };
+        match integer_series(&alias.this) {
+            // PostgreSQL names a FROM series column after the table alias.
+            Some(series) if in_from && alias.column_aliases.len() <= 1 => {
+                alias.this = series;
+                alias.column_aliases.resize(1, alias.alias.clone());
+            }
+            Some(series) if !in_from => {
+                alias.this = Expression::Function(Box::new(Function::new("UNNEST", vec![series])));
+            }
+            _ => {}
+        }
+    }
+    Ok(node)
+}
+
+/// `GENERATE_SERIES(start, end[, step])` with bounds built from integer literals
+/// and columns with + - *, and a nonzero integer literal step.
+fn integer_series(expr: &Expression) -> Option<Expression> {
+    fn digits(e: &Expression) -> Option<&String> {
+        match e {
+            Expression::Neg(op) => digits(&op.this),
+            Expression::Literal(lit) => match lit.as_ref() {
+                Literal::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn bound(e: &Expression) -> bool {
+        match e {
+            Expression::Column(_) => true,
+            Expression::Add(op) | Expression::Sub(op) | Expression::Mul(op) => {
+                bound(&op.left) && bound(&op.right)
+            }
+            _ => digits(e).is_some(),
+        }
+    }
+    let Expression::Function(f) = expr else {
+        return None;
+    };
+    let nonzero = |step: &Expression| digits(step).is_some_and(|n| n.bytes().any(|b| b != b'0'));
+    let ok = f.name.eq_ignore_ascii_case("GENERATE_SERIES")
+        && f.qualified_name.is_empty()
+        && matches!(&f.args[..], [a, b] | [a, b, _] if bound(a) && bound(b))
+        && f.args.get(2).is_none_or(nonzero);
+    if !ok {
+        return None;
+    }
+    let mut args = f.args.iter().cloned().map(Box::new);
+    let (start, end, step) = (args.next(), args.next(), args.next());
+    Some(Expression::GenerateSeries(Box::new(GenerateSeries {
+        start,
+        end,
+        step,
+        is_end_exclusive: None,
+    })))
+}
+
 pub(super) fn rewrite_unnest_expansion(
     select: &crate::expressions::Select,
     target: DialectType,

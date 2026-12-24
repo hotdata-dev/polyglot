@@ -92,6 +92,13 @@ pub(super) fn normalize(
         expr
     };
     let expr = statements::normalize_root(expr, &context);
+    let expr = if target == DialectType::DataFusion
+        && matches!(source, DialectType::PostgreSQL | DialectType::Redshift)
+    {
+        transform_recursive(expr, &collections::datafusion_integer_series)?
+    } else {
+        expr
+    };
 
     let expr = transform_recursive(expr, &|mut e| {
         if target == DialectType::DuckDB

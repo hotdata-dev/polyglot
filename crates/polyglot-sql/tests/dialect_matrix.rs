@@ -7407,6 +7407,61 @@ fn series_table_functions_preserve_source_columns_and_bounds() {
 }
 
 #[test]
+fn postgres_integer_generate_series_to_datafusion() {
+    use DialectType::{DataFusion, PostgreSQL, Redshift};
+    for (sql, expected) in [
+        (
+            "SELECT * FROM generate_series(1, 3)",
+            "SELECT * FROM generate_series(1, 3) AS generate_series(generate_series)",
+        ),
+        (
+            "SELECT g FROM generate_series(1, 5, 2) g",
+            "SELECT g FROM generate_series(1, 5, 2) AS g(g)",
+        ),
+        (
+            "SELECT * FROM generate_series(1, 3) AS g(v)",
+            "SELECT * FROM generate_series(1, 3) AS g(v)",
+        ),
+        (
+            "SELECT generate_series(1, 3)",
+            "SELECT unnest(generate_series(1, 3)) AS generate_series",
+        ),
+        (
+            "SELECT generate_series(5, 1, -2) AS v",
+            "SELECT unnest(generate_series(5, 1, -2)) AS v",
+        ),
+        (
+            "SELECT x, generate_series(1, x * 2) AS v FROM t",
+            "SELECT x, unnest(generate_series(1, x * 2)) AS v FROM t",
+        ),
+    ] {
+        assert_eq!(transpile(sql, PostgreSQL, DataFusion), expected);
+        assert_eq!(transpile(sql, Redshift, DataFusion), expected);
+    }
+    // Other series keep the generic SEQUENCE translation.
+    for sql in [
+        "SELECT generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL '1 day') AS v",
+        "SELECT generate_series(1, 2), generate_series(3, 5)",
+        "SELECT generate_series(1, 2), generate_series(1.5, 3.5)",
+        "SELECT generate_series(1, 3) + 1 AS v",
+    ] {
+        let out = transpile(sql, PostgreSQL, DataFusion);
+        assert!(
+            out.contains("sequence(") && !out.contains("unnest("),
+            "{out}"
+        );
+    }
+    assert_eq!(
+        transpile(
+            "SELECT * FROM generate_series(1, 3) g",
+            PostgreSQL,
+            PostgreSQL
+        ),
+        "SELECT * FROM GENERATE_SERIES(1, 3) AS g"
+    );
+}
+
+#[test]
 fn sqlite_rejects_parenthesized_compound_operands() {
     use DialectType::{BigQuery, DuckDB, PostgreSQL, SQLite};
     for op in ["UNION", "UNION ALL", "EXCEPT", "INTERSECT"] {
