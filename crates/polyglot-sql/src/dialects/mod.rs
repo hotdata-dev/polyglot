@@ -3284,6 +3284,14 @@ pub struct TranspileOptions {
     /// dialect transform that walks a subtree with `transform_recursive` gets
     /// the error too. Calls made outside a transpile always keep the subtree.
     pub propagate_transform_errors: bool,
+    /// Keep JSON `->` / `->>` operators when the target is DataFusion.
+    ///
+    /// Stock DataFusion has no such operators, so the default is `false`. Turn
+    /// it on for engines that add them (for example `datafusion-functions-json`).
+    ///
+    /// With a DuckDB source, JSON paths print as JSONPath strings (`'$.a'`),
+    /// which datafusion-functions-json reads as a literal key.
+    pub datafusion_json_arrows: bool,
 }
 
 #[cfg(feature = "transpile")]
@@ -3295,6 +3303,7 @@ impl Default for TranspileOptions {
             max_unsupported: 3,
             complexity_guard: ComplexityGuardOptions::default(),
             propagate_transform_errors: false,
+            datafusion_json_arrows: false,
         }
     }
 }
@@ -3677,6 +3686,7 @@ impl Dialect {
         config.unsupported_level = opts.unsupported_level;
         config.max_unsupported = opts.max_unsupported.max(1);
         config.complexity_guard = opts.complexity_guard;
+        config.datafusion_json_arrows |= opts.datafusion_json_arrows;
         let mut generator = Generator::with_config(config);
         generator.generate(expr)
     }
