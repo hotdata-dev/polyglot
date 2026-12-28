@@ -11986,7 +11986,8 @@ mod tests {
             sf_to("SELECT ARRAY_CONTAINS(x::VARIANT::INT, arr) FROM t", df),
             "SELECT array_contains(arr, CAST(x AS INT)) FROM t"
         );
-        // Kept unless the types visibly match: Snowflake does not match 1 with '1',
+        // Core DataFusion has no VARIANT type, so the cast is always removed there.
+        // Other targets keep it unless the types visibly match: Snowflake does not match 1 with '1',
         // and without VARIANT the target may coerce and match.
         // Decimal and float literals never qualify: targets may round them.
         // A cast value never qualifies: ClickHouse Int8 wraps 257 to 1.
@@ -12011,7 +12012,7 @@ mod tests {
                 "SELECT ARRAY_CONTAINS(1::VARIANT, [1.00000000000000001])",
                 df
             ),
-            "SELECT array_contains([1.00000000000000001], CAST(1 AS VARIANT))"
+            "SELECT array_contains([1.00000000000000001], 1)"
         );
         assert_eq!(
             sf_to(
@@ -12025,11 +12026,11 @@ mod tests {
                 "SELECT ARRAY_CONTAINS(9007199254740993::VARIANT, [9007199254740992.0])",
                 df
             ),
-            "SELECT array_contains([9007199254740992.0], CAST(9007199254740993 AS VARIANT))"
+            "SELECT array_contains([9007199254740992.0], 9007199254740993)"
         );
         assert_eq!(
             sf_to("SELECT ARRAY_CONTAINS(1.5::VARIANT, [1.5])", df),
-            "SELECT array_contains([1.5], CAST(1.5 AS VARIANT))"
+            "SELECT array_contains([1.5], 1.5)"
         );
         assert_eq!(
             sf_to("SELECT ARRAY_CONTAINS('a'::VARIANT, ['a', NULL])", df),
@@ -12037,19 +12038,19 @@ mod tests {
         );
         assert_eq!(
             sf_to("SELECT ARRAY_CONTAINS(2::VARIANT, arr) FROM t", df),
-            "SELECT array_contains(arr, CAST(2 AS VARIANT)) FROM t"
+            "SELECT array_contains(arr, 2) FROM t"
         );
         assert_eq!(
             sf_to("SELECT ARRAY_CONTAINS(x::VARIANT, ['1']) FROM t", df),
-            "SELECT array_contains(['1'], CAST(x AS VARIANT)) FROM t"
+            "SELECT array_contains(['1'], x) FROM t"
         );
         assert_eq!(
             sf_to("SELECT ARRAY_CONTAINS(1::VARIANT, (['1']))", df),
-            "SELECT array_contains((['1']), CAST(1 AS VARIANT))"
+            "SELECT array_contains((['1']), 1)"
         );
         assert_eq!(
             sf_to("SELECT ARRAY_CONTAINS(TO_VARIANT(1 + 0), ['1'])", df),
-            "SELECT array_contains(['1'], to_variant(1 + 0))"
+            "SELECT array_contains(['1'], 1 + 0)"
         );
         assert_eq!(
             sf_to(
@@ -12060,7 +12061,14 @@ mod tests {
         );
         assert_eq!(
             sf_to("SELECT ARRAY_CONTAINS(1::VARIANT, ['1'])", df),
-            "SELECT array_contains(['1'], CAST(1 AS VARIANT))"
+            "SELECT array_contains(['1'], 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(1::VARIANT, ['1'])",
+                DialectType::ClickHouse
+            ),
+            "SELECT has(['1'], CAST(1 AS VARIANT))"
         );
         assert_eq!(
             sf_to(

@@ -7680,7 +7680,11 @@ pub(super) fn rewrite(
                             {
                                 let mut args = f.args;
                                 let array = args.pop().unwrap();
-                                let value = strip_variant(args.pop().unwrap(), &array);
+                                // Core DataFusion has no VARIANT type (it comes from the
+                                // separate datafusion-variant crate), so a kept cast fails to
+                                // plan on a plain DataFusion: always remove it for that target.
+                                let always = matches!(target, DialectType::DataFusion);
+                                let value = strip_variant(args.pop().unwrap(), &array, always);
                                 return Ok(snowflake_array_contains(array, value, target));
                             }
                             match target {
@@ -18690,8 +18694,8 @@ fn literal_kind(expr: &Expression) -> Option<LiteralKind> {
 /// that kind. A cast value never qualifies: its translation may change the value
 /// (Snowflake TINYINT is NUMBER(38,0), ClickHouse Int8 wraps 257 to 1). Decimal, float and exponent
 /// numbers never qualify, since targets may round them (1 vs 1.00000000000000001).
-/// In every other case the VARIANT cast is kept.
-fn strip_variant(value: Expression, array: &Expression) -> Expression {
+/// In every other case the VARIANT cast is kept, unless `always` is set.
+fn strip_variant(value: Expression, array: &Expression, always: bool) -> Expression {
     fn is_variant(dt: &DataType) -> bool {
         matches!(dt, DataType::Custom { name } if name.eq_ignore_ascii_case("VARIANT"))
     }
@@ -18733,6 +18737,9 @@ fn strip_variant(value: Expression, array: &Expression) -> Expression {
     let Some(stripped) = strip(&value) else {
         return value;
     };
+    if always {
+        return stripped;
+    }
     // VARIANT only under a concrete cast (`x::VARIANT::INT`): the value is not a
     // VARIANT, so removing it cannot change the result.
     fn is_concrete_cast(expr: &Expression) -> bool {
