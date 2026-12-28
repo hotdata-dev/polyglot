@@ -7486,16 +7486,17 @@ fn postgres_integer_generate_series_to_datafusion() {
         assert_eq!(transpile(sql, PostgreSQL, DataFusion), expected);
         assert_eq!(transpile(sql, Redshift, DataFusion), expected);
     }
-    // Other series keep the generic SEQUENCE translation.
+    // Other series keep DataFusion's native function, not the unsupported SEQUENCE.
     for sql in [
         "SELECT generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL '1 day') AS v",
         "SELECT generate_series(1, 2), generate_series(3, 5)",
         "SELECT generate_series(1, 2), generate_series(1.5, 3.5)",
         "SELECT generate_series(1, 3) + 1 AS v",
+        "SELECT * FROM generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL '1 day') AS g(v)",
     ] {
         let out = transpile(sql, PostgreSQL, DataFusion);
         assert!(
-            out.contains("sequence(") && !out.contains("unnest("),
+            out.contains("generate_series(") && !out.contains("sequence(") && !out.contains("unnest("),
             "{out}"
         );
     }

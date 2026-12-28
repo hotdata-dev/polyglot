@@ -2220,8 +2220,10 @@ pub(super) fn normalize(
                                 && matches!(source, DialectType::Generic) => Action::Temporal(temporal::Action::TimestampTruncConvert),
                             "UNIFORM" if matches!(target, DialectType::Snowflake) => Action::Scalar(scalar::Action::GenericFunctionNormalize),
                             // GENERATE_SERIES -> SEQUENCE/UNNEST/EXPLODE for target dialects
+                            // DataFusion has GENERATE_SERIES natively: keep the calls the
+                            // integer-series pass did not translate (not the unsupported SEQUENCE).
                             "GENERATE_SERIES" if matches!(source, DialectType::PostgreSQL | DialectType::Redshift)
-                                && !matches!(target, DialectType::PostgreSQL | DialectType::Redshift | DialectType::TSQL | DialectType::Fabric) => Action::Collections(collections::Action::GenerateSeriesConvert),
+                                && !matches!(target, DialectType::PostgreSQL | DialectType::Redshift | DialectType::TSQL | DialectType::Fabric | DialectType::DataFusion) => Action::Collections(collections::Action::GenerateSeriesConvert),
                             // GENERATE_SERIES with interval normalization for PG target
                             "GENERATE_SERIES" if f.args.len() >= 3
                                 && matches!(source, DialectType::PostgreSQL | DialectType::Redshift)
