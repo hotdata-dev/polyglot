@@ -351,6 +351,9 @@ pub struct GeneratorConfig {
     pub max_unsupported: usize,
     /// Complexity guard limits for recursive generation paths.
     pub complexity_guard: ComplexityGuardOptions,
+    /// Keep JSON `->` / `->>` operators for the DataFusion target. Stock
+    /// DataFusion has no such operators, so this is off by default.
+    pub datafusion_json_arrows: bool,
     /// How to output function names (UPPER, lower, or as-is)
     pub normalize_functions: NormalizeFunctions,
     /// String escape character
@@ -657,6 +660,7 @@ impl Default for GeneratorConfig {
             unsupported_level: UnsupportedLevel::Warn,
             max_unsupported: 3,
             complexity_guard: ComplexityGuardOptions::default(),
+            datafusion_json_arrows: false,
             normalize_functions: NormalizeFunctions::Upper,
             string_escape: '\'',
             case_sensitive_identifiers: false,
@@ -24056,11 +24060,24 @@ impl Generator {
 
     fn generate_date_trunc(&mut self, f: &DateTruncFunc) -> Result<()> {
         if self.config.dialect == Some(DialectType::BigQuery) {
-            self.write_keyword("DATE_TRUNC");
+            let name = match f.original_name.as_deref() {
+                Some("TIMESTAMP_TRUNC") => "TIMESTAMP_TRUNC",
+                Some("DATETIME_TRUNC") => "DATETIME_TRUNC",
+                _ => "DATE_TRUNC",
+            };
+            self.write_keyword(name);
             self.write("(");
             self.generate_expression(&f.this)?;
             self.write(", ");
-            self.write_datetime_field(&f.unit);
+            if f.original_unit.is_some() {
+                self.write(&f.unit_sql());
+            } else {
+                self.write_datetime_field(&f.unit);
+            }
+            if let Some(zone) = &f.zone {
+                self.write(", ");
+                self.generate_expression(zone)?;
+            }
             self.write(")");
             return Ok(());
         }
@@ -24077,10 +24094,14 @@ impl Generator {
         } else {
             self.write_keyword("DATE_TRUNC");
         }
-        self.write("('");
-        self.write_datetime_field(&f.unit);
-        self.write("', ");
+        self.write("(");
+        self.generate_string_literal(&f.unit_sql())?;
+        self.write(", ");
         self.generate_expression(&f.this)?;
+        if let Some(zone) = &f.zone {
+            self.write(", ");
+            self.generate_expression(zone)?;
+        }
         self.write(")");
         Ok(())
     }
@@ -26198,12 +26219,10 @@ impl Generator {
             Some(DialectType::PostgreSQL) => true,
             Some(DialectType::MySQL) => true,
             Some(DialectType::DuckDB) => true,
-            // DataFusion supports -> / ->> via the datafusion-functions-json
-            // extension.
-            Some(DialectType::DataFusion) => true,
             Some(DialectType::CockroachDB) => true,
             Some(DialectType::StarRocks) => true,
             Some(DialectType::SQLite) => true,
+            Some(DialectType::DataFusion) => self.config.datafusion_json_arrows,
             // Other dialects use function syntax
             _ => false,
         }
@@ -26939,8 +26958,21 @@ impl Generator {
             && matches!(expression, Expression::JsonExtract(f) | Expression::JsonExtractScalar(f) if f.arrow_syntax)
     }
 
+    /// DataFusion with JSON arrows kept parses them below arithmetic and
+    /// comparison, like DuckDB, so it takes the same parentheses.
+    fn json_arrow_binds_low(&self, expression: &Expression) -> bool {
+        let df = self.config.dialect == Some(DialectType::DataFusion)
+            && self.config.datafusion_json_arrows;
+        let dialect = if df {
+            Some(DialectType::DuckDB)
+        } else {
+            self.config.dialect
+        };
+        Self::is_low_precedence_json_arrow(dialect, expression)
+    }
+
     fn generate_duckdb_json_arrow_operand(&mut self, expression: &Expression) -> Result<()> {
-        let wrap = Self::is_low_precedence_json_arrow(self.config.dialect, expression);
+        let wrap = self.json_arrow_binds_low(expression);
         if wrap {
             self.write("(");
         }
@@ -26970,7 +27002,7 @@ impl Generator {
         operator: &str,
         infix_operator: Option<InfixOperator>,
     ) -> Result<()> {
-        let wrap_left = Self::is_low_precedence_json_arrow(self.config.dialect, &op.left)
+        let wrap_left = self.json_arrow_binds_low(&op.left)
             || infix_operator.is_some_and(|parent| {
                 Self::infix_operand_needs_parentheses(
                     self.config.dialect,
@@ -27057,7 +27089,7 @@ impl Generator {
             self.write_formatted_comment(comment);
         }
         self.write_space();
-        let wrap_right = Self::is_low_precedence_json_arrow(self.config.dialect, &op.right)
+        let wrap_right = self.json_arrow_binds_low(&op.right)
             || infix_operator.is_some_and(|parent| {
                 Self::infix_operand_needs_parentheses(
                     self.config.dialect,
@@ -27733,7 +27765,7 @@ impl Generator {
         }
         // Function-like AST nodes such as MOD and DIV can render as infix
         // operators. Preserve their grouping under a symbolic unary operator.
-        let needs_parens = Self::is_low_precedence_json_arrow(self.config.dialect, &op.this)
+        let needs_parens = self.json_arrow_binds_low(&op.this)
             // A quantified LIKE can expand into a conjunction or disjunction.
             || (operator == "NOT" && matches!(op.this, Expression::And(_) | Expression::Or(_)))
             || (matches!(operator, "-" | "~")
@@ -27907,7 +27939,7 @@ impl Generator {
 
     fn generate_is_operand(&mut self, expression: &Expression) -> Result<()> {
         // IS binds more tightly than boolean connectors, prefix NOT and DuckDB JSON arrows.
-        let grouped = Self::is_low_precedence_json_arrow(self.config.dialect, expression)
+        let grouped = self.json_arrow_binds_low(expression)
             || matches!(
                 expression,
                 Expression::And(_)
@@ -35934,7 +35966,12 @@ impl Generator {
             | Some(DialectType::Hive) => "SEQUENCE",
             _ => "GENERATE_SERIES",
         };
-        self.write_keyword(fn_name);
+        // DataFusion's table function names are case-sensitive.
+        if matches!(self.config.dialect, Some(DialectType::DataFusion)) {
+            self.write("generate_series");
+        } else {
+            self.write_keyword(fn_name);
+        }
         self.write("(");
         let mut first = true;
         if let Some(start) = &e.start {

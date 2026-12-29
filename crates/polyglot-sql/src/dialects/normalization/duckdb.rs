@@ -65,7 +65,7 @@ pub(in crate::dialects) fn prepare_bigquery_conversion(
                 }
                 let unit = duckdb_trunc_unit(&f.args[0])?;
                 let this = f.args.pop().unwrap();
-                (DateTruncFunc { this, unit }, f.trailing_comments)
+                (DateTruncFunc::new(this, unit), f.trailing_comments)
             }
             Expression::DateTrunc(f) | Expression::TimestampTrunc(f) => (*f, Vec::new()),
             other => return Ok(other),
@@ -215,6 +215,8 @@ fn normalize_bigquery_trunc(mut trunc: DateTruncFunc, strict: bool) -> Result<Ex
         }
         None => {}
     }
+    trunc.original_name = None;
+    trunc.original_unit = None;
     Ok(Expression::DateTrunc(Box::new(trunc)))
 }
 
@@ -343,67 +345,205 @@ fn unresolved_division(target: DialectType) -> crate::error::Error {
     )
 }
 
-fn prepare_datafusion_division(expr: Expression) -> Result<Expression> {
-    // DuckDB `/` is floating-point division everywhere (`7 / 2` = 3.5), not
-    // only inside `//`, so the whole tree is rewritten once, bottom-up,
-    // including casts, functions, CASE and subqueries. Replacement nodes are
-    // not revisited, so a Div generated from `//` cannot be mistaken for a
-    // source `/`, even across nested integer divisions.
-    crate::traversal::transform_all(expr, &|mut expr| {
-        if let Expression::IntDiv(division) = expr {
-            return datafusion_int_div(*division);
+/// Outside a // subtree, only promote operands known to divide as integers.
+/// Restrict counts and rankings to inputs whose translation preserves the
+/// result (for example, COUNT of a row has different NULL semantics).
+fn plain_integer(expr: &Expression) -> bool {
+    match expr {
+        Expression::Paren(p) => plain_integer(&p.this),
+        Expression::Neg(n) => plain_integer(&n.this),
+        Expression::Add(b) | Expression::Sub(b) | Expression::Mul(b) | Expression::Mod(b) => {
+            plain_integer(&b.left) && plain_integer(&b.right)
         }
-        match &mut expr {
-            Expression::Div(b) => {
-                // Integer, decimal and unresolved source operands need
-                // floating arithmetic. Preserve an existing FLOAT operand
-                // rather than widening DuckDB's FLOAT/FLOAT division.
-                if datafusion_numeric_kind(&b.left) != NumericKind::Float
-                    && datafusion_numeric_kind(&b.right) != NumericKind::Float
-                {
-                    b.left = as_double(std::mem::replace(&mut b.left, Expression::number(0)));
+        Expression::Literal(_) => expression_numeric_kind(expr) == NumericKind::Integer,
+        Expression::Cast(c) | Expression::TryCast(c) | Expression::SafeCast(c) => {
+            // Casting fractional inputs rounds in DuckDB and truncates in DataFusion.
+            (super::scalar::data_type_numeric_kind(&c.to) == NumericKind::Integer
+                || matches!(
+                    c.to,
+                    DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::UInt128
+                        | DataType::Int128
+                )
+                || matches!(&c.to, DataType::Custom { name } if matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "INT1" | "INT2" | "INT4" | "INT8" | "INT16" | "INT128" |
+                    "SHORT" | "LONG" | "SIGNED" | "HUGEINT"
+                )))
+                && plain_integer(&c.this)
+        }
+        Expression::Count(c) => {
+            c.filter.is_none()
+                && c.ignore_nulls.is_none()
+                && matches!(
+                    (&c.this, c.star),
+                    (None, true) | (Some(Expression::Column(_)), false)
+                )
+        }
+        Expression::WindowFunction(w) => {
+            w.keep.is_none()
+                && w.over.window_name.is_none()
+                && w.over.frame.is_none()
+                && w.over
+                    .partition_by
+                    .iter()
+                    .all(|e| matches!(e, Expression::Column(_)))
+                && w.over
+                    .order_by
+                    .iter()
+                    .all(|o| o.with_fill.is_none() && matches!(o.this, Expression::Column(_)))
+                && match &w.this {
+                    Expression::Count(_) => plain_integer(&w.this),
+                    Expression::RowNumber(_) => true,
+                    Expression::Rank(r) => r.order_by.is_none() && r.args.is_empty(),
+                    Expression::DenseRank(r) => r.args.is_empty(),
+                    Expression::NTile(n) => {
+                        n.order_by.is_none()
+                            && n.num_buckets.as_ref().is_some_and(|e| {
+                                matches!(e, Expression::Literal(_)) && plain_integer(e)
+                            })
+                    }
+                    _ => false,
                 }
-            }
-            Expression::Cast(c) | Expression::TryCast(c) | Expression::SafeCast(c)
-                if super::scalar::data_type_numeric_kind(&c.to) == NumericKind::Integer
-                    && matches!(
-                        datafusion_numeric_kind(&c.this),
-                        NumericKind::Float | NumericKind::Decimal
-                    ) =>
-            {
-                // DuckDB rounds numeric casts to integers; DataFusion
-                // truncates. This also matters after a nested source `/`.
-                c.this = Expression::Round(Box::new(RoundFunc {
-                    this: std::mem::replace(&mut c.this, Expression::number(0)),
-                    decimals: Some(Expression::number(0)),
-                }));
-            }
-            _ => {}
         }
-        Ok(expr)
-    })
+        // A lowered integer // can itself be the dividend of a source /.
+        Expression::Div(_) => datafusion_numeric_kind(expr) == NumericKind::Integer,
+        _ => false,
+    }
 }
 
-/// DuckDB `a // b` for DataFusion: `a / NULLIF(b, 0)`, with a decimal operand
-/// made floating first. Operands of unknown type are an error.
-fn datafusion_int_div(mut division: BinaryFunc) -> Result<Expression> {
-    let kind = combine(
-        datafusion_numeric_kind(&division.this),
-        datafusion_numeric_kind(&division.expression),
-    );
-    if kind == NumericKind::Unknown {
-        return Err(unresolved_division(DialectType::DataFusion));
+/// DataFusion knows the types of columns even when no schema was supplied.
+/// Only duplicate simple references and aggregates, never volatile inputs or
+/// previously rewritten divisions. Test each operand before doing arithmetic
+/// so a zero divisor cannot trigger integer division in the condition.
+fn needs_integer_check(expr: &Expression) -> bool {
+    match expr {
+        Expression::Column(_) => true,
+        Expression::Paren(p) => needs_integer_check(&p.this),
+        Expression::Sum(f) | Expression::Min(f) | Expression::Max(f) => {
+            matches!(f.this, Expression::Column(_))
+                && f.filter.is_none()
+                && f.order_by.is_empty()
+                && f.having_max.is_none()
+                && f.limit.is_none()
+        }
+        _ => false,
     }
-    if kind == NumericKind::Decimal {
-        division.this = as_double(division.this);
+}
+
+fn datafusion_integer_check(expr: &Expression) -> Expression {
+    Expression::In(Box::new(crate::expressions::In {
+        this: Expression::Function(Box::new(Function::new("ARROW_TYPEOF", vec![expr.clone()]))),
+        expressions: [
+            "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
+        ]
+        .into_iter()
+        .map(Expression::string)
+        .collect(),
+        query: None,
+        not: false,
+        global: false,
+        unnest: None,
+        is_field: false,
+    }))
+}
+
+fn rewrite_datafusion_plain_division(expr: Expression) -> Result<Expression> {
+    let Expression::Div(mut op) = expr else {
+        return Ok(expr);
+    };
+    let left = needs_integer_check(&op.left);
+    let right = needs_integer_check(&op.right);
+    if (!left && !plain_integer(&op.left)) || (!right && !plain_integer(&op.right)) {
+        return Ok(Expression::Div(op));
     }
-    Ok(Expression::Div(Box::new(BinaryOp::new(
-        division.this,
-        Expression::Function(Box::new(Function::new(
-            "NULLIF".to_string(),
-            vec![division.expression, Expression::number(0)],
-        ))),
-    ))))
+    let condition = [(&op.left, left), (&op.right, right)]
+        .into_iter()
+        .filter(|(_, needed)| *needed)
+        .map(|(operand, _)| datafusion_integer_check(operand))
+        .reduce(|a, b| Expression::And(Box::new(BinaryOp::new(a, b))));
+    let original = condition.as_ref().map(|_| Expression::Div(op.clone()));
+    op.left = as_double(op.left);
+    let promoted = Expression::Div(op);
+    match condition {
+        None => Ok(promoted),
+        Some(check) => Ok(Expression::Case(Box::new(crate::expressions::Case {
+            operand: None,
+            whens: vec![(check, promoted)],
+            else_: original,
+            comments: Vec::new(),
+            inferred_type: None,
+        }))),
+    }
+}
+
+fn prepare_datafusion_division(expr: Expression) -> Result<Expression> {
+    // Inside // we also need the result type of each child and DuckDB's
+    // rounding casts. Handle that subtree once, without revisiting generated
+    // integer divisions as if they were source / operators.
+    crate::traversal::transform_with_dispatch(
+        expr,
+        &rewrite_datafusion_plain_division,
+        &|expr| !matches!(expr, Expression::IntDiv(_)),
+        &|expr, _| {
+            crate::traversal::transform_all(expr, &|mut expr| {
+                match &mut expr {
+                    Expression::Div(b) => {
+                        // Integer, decimal and unresolved source operands need
+                        // floating arithmetic. Preserve an existing FLOAT operand
+                        // rather than widening DuckDB's FLOAT/FLOAT division.
+                        if datafusion_numeric_kind(&b.left) != NumericKind::Float
+                            && datafusion_numeric_kind(&b.right) != NumericKind::Float
+                        {
+                            b.left =
+                                as_double(std::mem::replace(&mut b.left, Expression::number(0)));
+                        }
+                    }
+                    Expression::Cast(c) | Expression::TryCast(c) | Expression::SafeCast(c)
+                        if super::scalar::data_type_numeric_kind(&c.to) == NumericKind::Integer
+                            && matches!(
+                                datafusion_numeric_kind(&c.this),
+                                NumericKind::Float | NumericKind::Decimal
+                            ) =>
+                    {
+                        // DuckDB rounds numeric casts to integers; DataFusion
+                        // truncates. This also matters after a nested source `/`.
+                        c.this = Expression::Round(Box::new(RoundFunc {
+                            this: std::mem::replace(&mut c.this, Expression::number(0)),
+                            decimals: Some(Expression::number(0)),
+                        }));
+                    }
+                    Expression::IntDiv(_) => {
+                        let Expression::IntDiv(mut division) = expr else {
+                            unreachable!()
+                        };
+                        let kind = combine(
+                            datafusion_numeric_kind(&division.this),
+                            datafusion_numeric_kind(&division.expression),
+                        );
+                        if kind == NumericKind::Unknown {
+                            return Err(unresolved_division(DialectType::DataFusion));
+                        }
+                        if kind == NumericKind::Decimal {
+                            division.this = as_double(division.this);
+                        }
+                        return Ok(Expression::Div(Box::new(BinaryOp::new(
+                            division.this,
+                            Expression::Function(Box::new(Function::new(
+                                "NULLIF".to_string(),
+                                vec![division.expression, Expression::number(0)],
+                            ))),
+                        ))));
+                    }
+                    _ => {}
+                }
+                Ok(expr)
+            })
+        },
+    )
 }
 
 pub(in crate::dialects) fn prepare_integer_division(
@@ -515,6 +655,10 @@ mod tests {
                     inferred_type: None,
                 })),
                 unit: DateTimeField::Week,
+                original_unit: None,
+                inferred_type: None,
+                zone: None,
+                original_name: None,
             });
             let expr = if timestamp_trunc {
                 Expression::TimestampTrunc(trunc)

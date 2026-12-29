@@ -865,6 +865,63 @@ fn expand_select_order_by_all(
     Ok(sel)
 }
 
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+thread_local! {
+    static PROPAGATE_TRANSFORM_ERRORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the running transpile set [`TranspileOptions::propagate_transform_errors`].
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+fn propagate_transform_errors() -> bool {
+    PROPAGATE_TRANSFORM_ERRORS.with(|flag| flag.get())
+}
+
+/// Sets [`PROPAGATE_TRANSFORM_ERRORS`] for one transpile and restores the
+/// previous value on drop, so nested transpiles each see their own options.
+#[cfg(feature = "transpile")]
+struct PropagateTransformErrorsScope(bool);
+
+#[cfg(feature = "transpile")]
+impl PropagateTransformErrorsScope {
+    fn enter(on: bool) -> Self {
+        Self(PROPAGATE_TRANSFORM_ERRORS.with(|flag| flag.replace(on)))
+    }
+}
+
+#[cfg(feature = "transpile")]
+impl Drop for PropagateTransformErrorsScope {
+    fn drop(&mut self) {
+        PROPAGATE_TRANSFORM_ERRORS.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Keeps `original` when a child transform fails, unless the running transpile
+/// set [`TranspileOptions::propagate_transform_errors`]. The flag is ambient: it
+/// also applies to `transform_recursive` calls made from a transform callback
+/// during that transpile. Outside a transpile it is always off.
+#[cfg(any(
+    feature = "transpile",
+    feature = "ast-tools",
+    feature = "generate",
+    feature = "semantic"
+))]
+fn transform_or_keep(result: Result<Expression>, original: Expression) -> Result<Expression> {
+    match result {
+        Err(e) if propagate_transform_errors() => Err(e),
+        result => Ok(result.unwrap_or(original)),
+    }
+}
+
 /// Applies a dialect transform bottom-up through selected syntax children.
 ///
 /// The public entrypoint uses an explicit task stack for the recursion-heavy shapes
@@ -987,6 +1044,8 @@ where
             | Expression::ArrayOverlaps(_)
             | Expression::TsMatch(_)
             | Expression::Adjacent(_)
+            | Expression::DateTrunc(_)
+            | Expression::TimestampTrunc(_)
             | Expression::Like(_)
             | Expression::ILike(_)
             | Expression::Function(_)
@@ -1108,7 +1167,6 @@ where
             | Expression::UnixTimestamp(_)
             | Expression::MakeDate(_)
             | Expression::MakeTimestamp(_)
-            | Expression::TimestampTrunc(_)
             | Expression::TimeStrToUnix(_)
             | Expression::SHA(_)
             | Expression::SHA1Digest(_)
@@ -1299,7 +1357,14 @@ fn transform_with_recursive<F>(mut with: With, transform_fn: &F) -> Result<With>
 where
     F: Fn(Expression) -> Result<Expression>,
 {
-    transform_cte_bodies(&mut with, transform_fn)?;
+    with.ctes = with
+        .ctes
+        .into_iter()
+        .map(|mut cte| {
+            cte.this = transform_recursive(cte.this, transform_fn)?;
+            Ok(cte)
+        })
+        .collect::<Result<Vec<_>>>()?;
     if let Some(search) = with.search.take() {
         with.search = Some(Box::new(transform_recursive(*search, transform_fn)?));
     }
@@ -1320,11 +1385,13 @@ where
         .expressions
         .into_iter()
         .map(|mut ordered| {
-            ordered.this = transform_recursive(ordered.this, transform_fn)?;
+            let original = ordered.this.clone();
+            ordered.this =
+                transform_or_keep(transform_recursive(ordered.this, transform_fn), original)?;
             match transform_fn(Expression::Ordered(Box::new(ordered.clone()))) {
                 Ok(Expression::Ordered(transformed)) => Ok(*transformed),
-                Ok(_) => Ok(ordered),
-                Err(e) => Err(e),
+                Err(e) if propagate_transform_errors() => Err(e),
+                Ok(_) | Err(_) => Ok(ordered),
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1337,16 +1404,68 @@ where
     feature = "generate",
     feature = "semantic"
 ))]
-// hotdata fork: a failed transform inside a CTE body fails the transpile.
-// Upstream puts the untransformed body back, which leaves source-dialect SQL
-// in the output when one of polyglot's own transforms rejects a construct.
+// A failed transform inside a CTE must leave its original body intact. Copy
+// and discard that backup iteratively: derived Clone and Drop recurse through
+// the entire nested query without passing through transform_recursive.
+// A transpile that propagates transform errors needs no backup.
 fn transform_cte_bodies<F>(with: &mut With, transform_fn: &F) -> Result<()>
 where
     F: Fn(Expression) -> Result<Expression>,
 {
+    use crate::ast_children::for_each_child_mut;
+
+    enum Task {
+        Visit(Expression),
+        Restore(Expression),
+    }
+
     for cte in &mut with.ctes {
         let body = std::mem::replace(&mut cte.this, Expression::null());
-        cte.this = transform_recursive(body, transform_fn)?;
+        if propagate_transform_errors() {
+            cte.this = transform_recursive(body, transform_fn)?;
+            continue;
+        }
+        let mut tasks = vec![Task::Visit(body)];
+        let mut originals = Vec::new();
+        let mut copies = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(mut node) => {
+                    let start = tasks.len();
+                    for_each_child_mut(&mut node, |child| {
+                        tasks.push(Task::Visit(std::mem::replace(child, Expression::null())));
+                    });
+                    // Visit children in reverse so restoration pops in field order.
+                    tasks.push(Task::Restore(node));
+                    tasks[start..].rotate_right(1);
+                }
+                Task::Restore(mut node) => {
+                    let mut copy = node.clone();
+                    for_each_child_mut(&mut node, |child| {
+                        *child = originals.pop().expect("completed original child");
+                    });
+                    for_each_child_mut(&mut copy, |child| {
+                        *child = copies.pop().expect("completed backup child");
+                    });
+                    originals.push(node);
+                    copies.push(copy);
+                }
+            }
+        }
+        let original = originals.pop().expect("completed CTE body");
+        let backup = copies.pop().expect("completed CTE backup");
+        match transform_recursive(original, transform_fn) {
+            Ok(transformed) => {
+                cte.this = transformed;
+                let mut pending = vec![backup];
+                while let Some(mut node) = pending.pop() {
+                    for_each_child_mut(&mut node, |child| {
+                        pending.push(std::mem::replace(child, Expression::null()));
+                    });
+                }
+            }
+            Err(_) => cte.this = backup,
+        }
     }
     Ok(())
 }
@@ -1529,12 +1648,14 @@ where
                     .into_iter()
                     .map(|o| {
                         let mut o = o;
-                        o.this = transform_recursive(o.this, transform_fn)?;
+                        let original = o.this.clone();
+                        o.this =
+                            transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                         // Also apply transform to the Ordered wrapper itself (for NULLS FIRST etc.)
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                             Ok(Expression::Ordered(transformed)) => Ok(*transformed),
-                            Ok(_) => Ok(o),
-                            Err(e) => Err(e),
+                            Err(e) if propagate_transform_errors() => Err(e),
+                            Ok(_) | Err(_) => Ok(o),
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1548,11 +1669,15 @@ where
                         .into_iter()
                         .map(|o| {
                             let mut o = o;
-                            o.this = transform_recursive(o.this, transform_fn)?;
+                            let original = o.this.clone();
+                            o.this = transform_or_keep(
+                                transform_recursive(o.this, transform_fn),
+                                original,
+                            )?;
                             match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                                 Ok(Expression::Ordered(transformed)) => Ok(*transformed),
-                                Ok(_) => Ok(o),
-                                Err(e) => Err(e),
+                                Err(e) if propagate_transform_errors() => Err(e),
+                                Ok(_) | Err(_) => Ok(o),
                             }
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -1922,8 +2047,10 @@ where
                 .whens
                 .into_iter()
                 .map(|(cond, then)| {
-                    let new_cond = transform_recursive(cond, transform_fn)?;
-                    let new_then = transform_recursive(then, transform_fn)?;
+                    let new_cond =
+                        transform_or_keep(transform_recursive(cond.clone(), transform_fn), cond)?;
+                    let new_then =
+                        transform_or_keep(transform_recursive(then.clone(), transform_fn), then)?;
                     Ok((new_cond, new_then))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1956,10 +2083,6 @@ where
             f.this = transform_recursive(f.this, transform_fn)?;
             f.expression = transform_recursive(f.expression, transform_fn)?;
             Expression::DateDiff(f)
-        }
-        Expression::DateTrunc(mut f) => {
-            f.this = transform_recursive(f.this, transform_fn)?;
-            Expression::DateTrunc(f)
         }
         Expression::Extract(mut f) => {
             f.this = transform_recursive(f.this, transform_fn)?;
@@ -2009,11 +2132,13 @@ where
                     .into_iter()
                     .map(|o| {
                         let mut o = o;
-                        o.this = transform_recursive(o.this, transform_fn)?;
+                        let original = o.this.clone();
+                        o.this =
+                            transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                             Ok(Expression::Ordered(transformed)) => Ok(*transformed),
-                            Ok(_) => Ok(o),
-                            Err(e) => Err(e),
+                            Err(e) if propagate_transform_errors() => Err(e),
+                            Ok(_) | Err(_) => Ok(o),
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -2036,11 +2161,13 @@ where
                     .into_iter()
                     .map(|o| {
                         let mut o = o;
-                        o.this = transform_recursive(o.this, transform_fn)?;
+                        let original = o.this.clone();
+                        o.this =
+                            transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                             Ok(Expression::Ordered(transformed)) => Ok(*transformed),
-                            Ok(_) => Ok(o),
-                            Err(e) => Err(e),
+                            Err(e) if propagate_transform_errors() => Err(e),
+                            Ok(_) | Err(_) => Ok(o),
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -2063,11 +2190,13 @@ where
                     .into_iter()
                     .map(|o| {
                         let mut o = o;
-                        o.this = transform_recursive(o.this, transform_fn)?;
+                        let original = o.this.clone();
+                        o.this =
+                            transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                         match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                             Ok(Expression::Ordered(transformed)) => Ok(*transformed),
-                            Ok(_) => Ok(o),
-                            Err(e) => Err(e),
+                            Err(e) if propagate_transform_errors() => Err(e),
+                            Ok(_) | Err(_) => Ok(o),
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -2128,7 +2257,8 @@ where
                 .set
                 .into_iter()
                 .map(|(id, val)| {
-                    let new_val = transform_recursive(val, transform_fn)?;
+                    let new_val =
+                        transform_or_keep(transform_recursive(val.clone(), transform_fn), val)?;
                     Ok((id, new_val))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2215,14 +2345,7 @@ where
 
         // ===== CTE expressions =====
         Expression::With(mut w) => {
-            w.ctes = w
-                .ctes
-                .into_iter()
-                .map(|mut cte| {
-                    cte.this = transform_recursive(cte.this, transform_fn)?;
-                    Ok(cte)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            transform_cte_bodies(&mut w, transform_fn)?;
             Expression::With(w)
         }
         Expression::Cte(mut c) => {
@@ -2324,11 +2447,15 @@ where
                     order_by
                         .into_iter()
                         .map(|mut ordered| {
-                            ordered.this = transform_recursive(ordered.this, transform_fn)?;
+                            let original = ordered.this.clone();
+                            ordered.this = transform_or_keep(
+                                transform_recursive(ordered.this, transform_fn),
+                                original,
+                            )?;
                             match transform_fn(Expression::Ordered(Box::new(ordered.clone()))) {
                                 Ok(Expression::Ordered(transformed)) => Ok(*transformed),
-                                Ok(_) => Ok(ordered),
-                                Err(e) => Err(e),
+                                Err(e) if propagate_transform_errors() => Err(e),
+                                Ok(_) | Err(_) => Ok(ordered),
                             }
                         })
                         .collect::<Result<Vec<_>>>()?,
@@ -2592,11 +2719,13 @@ where
                 .order_by
                 .into_iter()
                 .map(|mut o| {
-                    o.this = transform_recursive(o.this, transform_fn)?;
+                    let original = o.this.clone();
+                    o.this =
+                        transform_or_keep(transform_recursive(o.this, transform_fn), original)?;
                     match transform_fn(Expression::Ordered(Box::new(o.clone()))) {
                         Ok(Expression::Ordered(transformed)) => Ok(*transformed),
-                        Ok(_) => Ok(o),
-                        Err(e) => Err(e),
+                        Err(e) if propagate_transform_errors() => Err(e),
+                        Ok(_) | Err(_) => Ok(o),
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -3145,6 +3274,24 @@ pub struct TranspileOptions {
     pub max_unsupported: usize,
     /// Complexity guard limits used while parsing, transforming, and generating.
     pub complexity_guard: ComplexityGuardOptions,
+    /// Return a dialect transform's error raised inside a CTE body, an ORDER BY
+    /// item, a CASE branch or an UPDATE SET value, instead of keeping that
+    /// subtree untransformed. Default `false`.
+    ///
+    /// The setting is ambient for the duration of the transpile: any
+    /// [`transform_recursive`] or [`Dialect::transform`] call made from a
+    /// transform callback during that transpile inherits it, so a custom
+    /// dialect transform that walks a subtree with `transform_recursive` gets
+    /// the error too. Calls made outside a transpile always keep the subtree.
+    pub propagate_transform_errors: bool,
+    /// Keep JSON `->` / `->>` operators when the target is DataFusion.
+    ///
+    /// Stock DataFusion has no such operators, so the default is `false`. Turn
+    /// it on for engines that add them (for example `datafusion-functions-json`).
+    ///
+    /// With a DuckDB source, JSON paths print as JSONPath strings (`'$.a'`),
+    /// which datafusion-functions-json reads as a literal key.
+    pub datafusion_json_arrows: bool,
 }
 
 #[cfg(feature = "transpile")]
@@ -3155,6 +3302,8 @@ impl Default for TranspileOptions {
             unsupported_level: UnsupportedLevel::Warn,
             max_unsupported: 3,
             complexity_guard: ComplexityGuardOptions::default(),
+            propagate_transform_errors: false,
+            datafusion_json_arrows: false,
         }
     }
 }
@@ -3537,6 +3686,7 @@ impl Dialect {
         config.unsupported_level = opts.unsupported_level;
         config.max_unsupported = opts.max_unsupported.max(1);
         config.complexity_guard = opts.complexity_guard;
+        config.datafusion_json_arrows |= opts.datafusion_json_arrows;
         let mut generator = Generator::with_config(config);
         generator.generate(expr)
     }
@@ -3599,6 +3749,16 @@ impl Dialect {
         let preprocessed = self.preprocess(expr)?;
         // Then apply recursive transformation
         transform_recursive(preprocessed, &|node| {
+            // Existing dialect rewrites work on source-ordered function arguments.
+            // Keep synthesized truncations in their target-independent form.
+            let node = match node {
+                Expression::DateTrunc(f) | Expression::TimestampTrunc(f)
+                    if f.original_name.is_some() =>
+                {
+                    normalization::temporal::trunc_call(*f, self.dialect_type)
+                }
+                other => other,
+            };
             // Calls with retained source semantics are lowered by the generator;
             // ordinary AST visitors and optimizer passes still see their shared node kind.
             if node.source_dialect().is_some()
@@ -3891,6 +4051,10 @@ impl Dialect {
     /// example, PostgreSQL -> T-SQL `CAST(float_col AS INT)` needs a `ROUND(.., 0)`
     /// to keep PostgreSQL's rounding semantics, which is only known to apply when
     /// `float_col` is a float. Requires the `semantic` feature.
+    ///
+    /// Best-effort: types are inferred once on the source AST, so a later rewrite
+    /// that rebuilds a node (e.g. DuckDB `IF` -> `CASE`) may drop its type, and the
+    /// annotator's fallback for unknown functions copies the first argument's type.
     #[cfg(all(feature = "transpile", feature = "semantic"))]
     pub fn transpile_with_schema<T: TranspileTarget>(
         &self,
@@ -3911,11 +4075,11 @@ impl Dialect {
         sql: &str,
         target_dialect: &Dialect,
         opts: &TranspileOptions,
-        // Optional per-statement annotation applied before the target transform
-        // (used for schema-aware type inference). Kept as a closure so this
-        // signature does not reference the `semantic`-gated schema/optimizer types.
+        // Optional per-statement type annotation (schema-aware transpilation).
+        // A closure keeps this signature free of `semantic`-gated types.
         annotate: Option<&dyn Fn(&mut Expression)>,
     ) -> Result<Vec<String>> {
+        let _propagate = PropagateTransformErrorsScope::enter(opts.propagate_transform_errors);
         let mut effective_opts = opts.clone();
         effective_opts.complexity_guard =
             self.default_transpile_complexity_guard(target_dialect, opts.complexity_guard);
@@ -3947,6 +4111,18 @@ impl Dialect {
             .into_iter()
             .map(|expr| {
                 let expr = if track { normalization::sqlite_placeholder_indices(expr)? } else { expr };
+                // Schema-aware transpilation: annotate column types once, right
+                // after parsing, so the prepare passes below and the source and
+                // target transforms all see `inferred_type` (e.g. the DuckDB ->
+                // BigQuery date truncation, the PostgreSQL float-to-int CAST rounding).
+                let expr = match annotate {
+                    Some(annotate) => {
+                        let mut e = expr;
+                        annotate(&mut e);
+                        e
+                    }
+                    None => expr,
+                };
                 // Reject unsupported source semantics before normalization can
                 // erase them. This AST-only pass shares conversion decisions with
                 // the generator and never renders throwaway SQL.
@@ -3959,17 +4135,6 @@ impl Dialect {
                 let expr =
                     normalization::vertica::prepare_conversion(expr, self.dialect_type, target)?;
                 normalization::vertica::validate_conversion(&expr, self.dialect_type, target)?;
-
-                // Schema-aware transpilation: apply the optional annotation pass
-                // (type inference) so type-dependent target rewrites see column
-                // types (e.g. the PostgreSQL float-to-integer CAST rounding).
-                let expr = if let Some(annotate) = annotate {
-                    let mut e = expr;
-                    annotate(&mut e);
-                    e
-                } else {
-                    expr
-                };
                 let expr = normalization::duckdb::prepare_integer_division(
                     expr,
                     self.dialect_type,
@@ -4927,8 +5092,9 @@ impl Dialect {
 
         fn is_session_week_trunc(node: &Expression) -> bool {
             match node {
-                Expression::DateTrunc(date_trunc) => {
+                Expression::DateTrunc(date_trunc) | Expression::TimestampTrunc(date_trunc) => {
                     matches!(date_trunc.unit, DateTimeField::Week)
+                        || matches!(&date_trunc.unit, DateTimeField::Custom(unit) if matches!(unit.to_ascii_uppercase().as_str(), "W" | "WK" | "WEEKOFYEAR" | "WOY" | "WY"))
                 }
                 Expression::Function(function)
                     if !function.quoted && function.name.eq_ignore_ascii_case("DATE_TRUNC") =>
@@ -11723,6 +11889,293 @@ mod tests {
             .unwrap();
         eprintln!("ARRAY_CONTAINS Snowflake->Snowflake: {}", result[0]);
         assert_eq!(result[0], "SELECT ARRAY_CONTAINS(x, [1, NULL, 3])");
+    }
+
+    fn sf_to(sql: &str, target: DialectType) -> String {
+        Dialect::get(DialectType::Snowflake)
+            .transpile(sql, target)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_arg_order() {
+        // Snowflake ARRAY_CONTAINS(value, array): other targets take the array first.
+        let cases = [
+            (
+                DialectType::DataFusion,
+                "SELECT array_contains(arr, 2) FROM t",
+            ),
+            (DialectType::ClickHouse, "SELECT has(arr, 2) FROM t"),
+            (DialectType::PostgreSQL, "SELECT (2 = ANY(arr)) FROM t"),
+            (DialectType::Spark, "SELECT ARRAY_CONTAINS(arr, 2) FROM t"),
+            (
+                DialectType::Databricks,
+                "SELECT ARRAY_CONTAINS(arr, 2) FROM t",
+            ),
+            (DialectType::Trino, "SELECT CONTAINS(arr, 2) FROM t"),
+            (
+                DialectType::Drill,
+                "SELECT REPEATED_CONTAINS(arr, 2) FROM t",
+            ),
+            (DialectType::BigQuery, "SELECT (2 IN UNNEST(arr)) FROM t"),
+        ];
+        for (target, expected) in cases {
+            let sql = "SELECT ARRAY_CONTAINS(2, arr) FROM t";
+            assert_eq!(sf_to(sql, target), expected, "{sql} -> {target:?}");
+        }
+        // Same-dialect round trip is unchanged.
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(2::VARIANT, arr) FROM t",
+                DialectType::Snowflake
+            ),
+            "SELECT ARRAY_CONTAINS(CAST(2 AS VARIANT), arr) FROM t"
+        );
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_args_used_once() {
+        // No NULL guards: each argument appears exactly once in the output.
+        let sql = "SELECT ARRAY_CONTAINS(CASE WHEN RANDOM() < 0.5 THEN NULL ELSE 1 END, [1, NULL])";
+        for target in [
+            DialectType::DataFusion,
+            DialectType::ClickHouse,
+            DialectType::PostgreSQL,
+            DialectType::Spark,
+            DialectType::Trino,
+            DialectType::BigQuery,
+        ] {
+            let out = sf_to(sql, target);
+            assert_eq!(
+                out.to_uppercase().matches("RAND").count(),
+                1,
+                "{target:?}: {out}"
+            );
+            // The needle and the array literal each hold one NULL.
+            assert_eq!(out.matches("NULL").count(), 2, "{target:?}: {out}");
+        }
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_variant_strip() {
+        let df = DialectType::DataFusion;
+        // Removed when the value's type matches every element of an array literal.
+        for sql in [
+            "SELECT ARRAY_CONTAINS(2::VARIANT, [1, 2])",
+            "SELECT ARRAY_CONTAINS(2::VARIANT::VARIANT, [1, 2])",
+            "SELECT ARRAY_CONTAINS(TO_VARIANT(2), [1, 2])",
+            "SELECT ARRAY_CONTAINS(TRY_CAST(2 AS VARIANT), [1, 2])",
+        ] {
+            assert_eq!(sf_to(sql, df), "SELECT array_contains([1, 2], 2)", "{sql}");
+        }
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(2::VARIANT, ([1, 2]))", df),
+            "SELECT array_contains(([1, 2]), 2)"
+        );
+        // Parentheses, negation and an outer cast are looked through.
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS((2::VARIANT), [1, 2])", df),
+            "SELECT array_contains([1, 2], (2))"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(-1::VARIANT, [1, -1])", df),
+            "SELECT array_contains([1, -1], -1)"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(x::VARIANT::INT, arr) FROM t", df),
+            "SELECT array_contains(arr, CAST(x AS INT)) FROM t"
+        );
+        // Core DataFusion has no VARIANT type, so the cast is always removed there.
+        // Other targets keep it unless the types visibly match: Snowflake does not match 1 with '1',
+        // and without VARIANT the target may coerce and match.
+        // Decimal and float literals never qualify: targets may round them.
+        // A cast value never qualifies: ClickHouse Int8 wraps 257 to 1.
+        for (sql, expected) in [
+            (
+                "SELECT ARRAY_CONTAINS((CAST(257 AS TINYINT))::VARIANT, [1])",
+                "SELECT has([1], CAST((CAST(257 AS Nullable(Int8))) AS VARIANT))",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS((CAST(65537 AS SMALLINT))::VARIANT, [1])",
+                "SELECT has([1], CAST((CAST(65537 AS Nullable(Int16))) AS VARIANT))",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS((CAST(4294967297 AS INT))::VARIANT, [1])",
+                "SELECT has([1], CAST((CAST(4294967297 AS Nullable(Int32))) AS VARIANT))",
+            ),
+        ] {
+            assert_eq!(sf_to(sql, DialectType::ClickHouse), expected, "{sql}");
+        }
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(1::VARIANT, [1.00000000000000001])",
+                df
+            ),
+            "SELECT array_contains([1.00000000000000001], 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(1::VARIANT, [1.00000000000000001])",
+                DialectType::ClickHouse
+            ),
+            "SELECT has([1.00000000000000001], CAST(1 AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(9007199254740993::VARIANT, [9007199254740992.0])",
+                df
+            ),
+            "SELECT array_contains([9007199254740992.0], 9007199254740993)"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(1.5::VARIANT, [1.5])", df),
+            "SELECT array_contains([1.5], 1.5)"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS('a'::VARIANT, ['a', NULL])", df),
+            "SELECT array_contains(['a', NULL], 'a')"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(2::VARIANT, arr) FROM t", df),
+            "SELECT array_contains(arr, 2) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(x::VARIANT, ['1']) FROM t", df),
+            "SELECT array_contains(['1'], x) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(1::VARIANT, (['1']))", df),
+            "SELECT array_contains((['1']), 1)"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(TO_VARIANT(1 + 0), ['1'])", df),
+            "SELECT array_contains(['1'], 1 + 0)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(b::VARIANT, [1]) FROM t",
+                DialectType::ClickHouse
+            ),
+            "SELECT has([1], CAST(b AS VARIANT)) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT ARRAY_CONTAINS(1::VARIANT, ['1'])", df),
+            "SELECT array_contains(['1'], 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(1::VARIANT, ['1'])",
+                DialectType::ClickHouse
+            ),
+            "SELECT has(['1'], CAST(1 AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(TRUE::VARIANT, [1])",
+                DialectType::ClickHouse
+            ),
+            "SELECT has([1], CAST(TRUE AS VARIANT))"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS('1'::VARIANT, [1])",
+                DialectType::PostgreSQL
+            ),
+            "SELECT (CAST('1' AS VARIANT) = ANY(ARRAY[1]))"
+        );
+    }
+
+    #[test]
+    fn test_array_contains_snowflake_not_swapped() {
+        // An array literal as the first argument is not Snowflake's signature: no swap.
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS([1, 2, NULL], 1)",
+                DialectType::DataFusion
+            ),
+            "SELECT array_contains([1, 2, NULL], 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(ARRAY_CONSTRUCT(1, 2), 1)",
+                DialectType::Spark
+            ),
+            "SELECT ARRAY_CONTAINS(ARRAY(1, 2), 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS(([1, 2]), 1)",
+                DialectType::DataFusion
+            ),
+            "SELECT array_contains(([1, 2]), 1)"
+        );
+        assert_eq!(
+            sf_to(
+                "SELECT ARRAY_CONTAINS((ARRAY_CONSTRUCT(1, 2)), 1)",
+                DialectType::DataFusion
+            ),
+            "SELECT array_contains(([1, 2]), 1)"
+        );
+        // LIST_CONTAINS / LIST_HAS already take the array first.
+        assert_eq!(
+            sf_to(
+                "SELECT LIST_CONTAINS(arr, 1) FROM t",
+                DialectType::DataFusion
+            ),
+            "SELECT array_contains(arr, 1) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT LIST_CONTAINS(arr, 1) FROM t", DialectType::Spark),
+            "SELECT ARRAY_CONTAINS(arr, 1) FROM t"
+        );
+        assert_eq!(
+            sf_to("SELECT LIST_HAS(arr, 1) FROM t", DialectType::DataFusion),
+            "SELECT array_contains(arr, 1) FROM t"
+        );
+    }
+
+    #[test]
+    fn test_array_contains_bigquery_in_unnest() {
+        // BigQuery: value IN UNNEST(array), so aggregates and window functions in the
+        // value stay valid (no subquery, value used once).
+        let bq = DialectType::BigQuery;
+        let cases = [
+            (
+                "SELECT ARRAY_CONTAINS(ROW_NUMBER() OVER (ORDER BY x), [1]) FROM t",
+                "SELECT (ROW_NUMBER() OVER (ORDER BY x NULLS LAST) IN UNNEST([1])) FROM t",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS(COUNT(*), [3]) FROM t",
+                "SELECT (COUNT(*) IN UNNEST([3])) FROM t",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS(BITAND_AGG(x), [1]) AS r FROM t",
+                "SELECT (BITAND_AGG(x) IN UNNEST([1])) AS r FROM t",
+            ),
+            (
+                "SELECT ARRAY_CONTAINS(_col, arr) FROM t",
+                "SELECT (_col IN UNNEST(arr)) FROM t",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(sf_to(sql, bq), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_array_contains_bigquery_alias_does_not_capture_value() {
+        // The UNNEST element alias must not shadow a `_col` column in the value.
+        let result = Dialect::get(DialectType::Spark)
+            .transpile(
+                "SELECT ARRAY_CONTAINS(arr, _col) FROM t",
+                DialectType::BigQuery,
+            )
+            .unwrap();
+        assert_eq!(
+            result[0],
+            "SELECT EXISTS(SELECT 1 FROM UNNEST(arr) AS _col_2 WHERE _col_2 = _col) FROM t"
+        );
     }
 
     #[test]

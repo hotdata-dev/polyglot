@@ -3,7 +3,9 @@
 //! bare column references.
 use polyglot_sql::expressions::DataType;
 use polyglot_sql::schema::{MappingSchema, Schema};
-use polyglot_sql::{transpile, transpile_with_schema_by_name, DialectType, TranspileOptions};
+use polyglot_sql::{
+    transpile, transpile_with_schema_by_name, DialectType, TranspileOptions, UnsupportedLevel,
+};
 
 fn schema() -> MappingSchema {
     let mut schema = MappingSchema::new();
@@ -80,4 +82,40 @@ fn unknown_dialect_names_are_reported() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("Unknown dialect"), "got: {err}");
+}
+
+fn date_schema() -> MappingSchema {
+    let mut schema = MappingSchema::new();
+    schema
+        .add_table("t", &[("d".to_string(), DataType::Date)], None)
+        .unwrap();
+    schema
+}
+
+#[test]
+fn schema_types_reach_the_prepare_passes() {
+    // DuckDB -> BigQuery date truncation depends on the operand type. The
+    // schema must be applied before that prepare pass, as for an explicit cast.
+    let run = |sql: &str, level| {
+        let opts = TranspileOptions::default().with_unsupported_level(level);
+        transpile_with_schema_by_name(sql, "duckdb", "bigquery", &date_schema(), &opts)
+    };
+    // The explicit-cast form (no schema needed) is converted to DATETIME.
+    let cast = run(
+        "SELECT date_trunc('hour', CAST(d AS DATE)) FROM t",
+        UnsupportedLevel::Ignore,
+    )
+    .unwrap();
+    assert_eq!(
+        cast,
+        vec!["SELECT DATE_TRUNC(CAST(CAST(d AS DATE) AS DATETIME), HOUR) FROM t"]
+    );
+    // The bare DATE column gets the same DATETIME conversion, and is not
+    // reported as an unresolved operand type under `Raise`.
+    for level in [UnsupportedLevel::Ignore, UnsupportedLevel::Raise] {
+        assert_eq!(
+            run("SELECT date_trunc('hour', d) FROM t", level).unwrap(),
+            vec!["SELECT DATE_TRUNC(CAST(d AS DATETIME), HOUR) FROM t"]
+        );
+    }
 }

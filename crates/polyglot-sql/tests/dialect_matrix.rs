@@ -25,6 +25,54 @@ fn transpile_succeeds(sql: &str, from: DialectType, to: DialectType) -> bool {
     source_dialect.transpile(sql, to).is_ok()
 }
 
+#[test]
+fn truncation_exposes_typed_units_values_and_zones() {
+    use polyglot_sql::{expressions::DateTimeField, Expression};
+    use DialectType::*;
+
+    for dialect in [
+        Snowflake, PostgreSQL, DuckDB, Spark, Databricks, Trino, Presto, Redshift, TSQL,
+    ] {
+        let sql = match dialect {
+            TSQL => "SELECT DATETRUNC(month, created_at)",
+            PostgreSQL => "SELECT DATE_TRUNC('month', created_at, 'America/New_York')",
+            _ => "SELECT DATE_TRUNC('month', created_at)",
+        };
+        let ast = polyglot_sql::parse(sql, dialect).unwrap();
+        let Expression::Select(select) = &ast[0] else {
+            panic!("{sql}")
+        };
+        let Expression::TimestampTrunc(trunc) = &select.expressions[0] else {
+            panic!("{dialect:?}: {ast:?}")
+        };
+        assert_eq!(trunc.unit, DateTimeField::Month);
+        assert!(matches!(&trunc.this, Expression::Column(c) if c.name.name == "created_at"));
+        if dialect == PostgreSQL {
+            assert_eq!(trunc.zone, Some(Expression::string("America/New_York")));
+            assert!(transpile(sql, dialect, dialect).contains(", 'America/New_York')"));
+        } else {
+            assert!(trunc.zone.is_none());
+        }
+    }
+
+    let sql = "SELECT DATE_TRUNC(d, WEEK(MONDAY)), TIMESTAMP_TRUNC(ts, DAY, tz), DATETIME_TRUNC(dt, MONTH)";
+    let ast = polyglot_sql::parse(sql, BigQuery).unwrap();
+    let Expression::Select(select) = &ast[0] else {
+        panic!("{sql}")
+    };
+    let [Expression::DateTrunc(date), Expression::TimestampTrunc(ts), Expression::TimestampTrunc(dt)] =
+        select.expressions.as_slice()
+    else {
+        panic!("{ast:?}")
+    };
+    assert_eq!(date.unit, DateTimeField::WeekWithModifier("MONDAY".into()));
+    assert_eq!(ts.unit, DateTimeField::Day);
+    assert!(matches!(&ts.zone, Some(Expression::Column(c)) if c.name.name == "tz"));
+    assert_eq!(dt.unit, DateTimeField::Month);
+    assert_eq!(polyglot_sql::generate(&ast[0], BigQuery).unwrap(), sql);
+    assert_eq!(transpile(sql, BigQuery, BigQuery), sql);
+}
+
 mod duckdb_bigquery {
     use super::*;
     use DialectType::{BigQuery, DuckDB};
@@ -7404,6 +7452,62 @@ fn series_table_functions_preserve_source_columns_and_bounds() {
     ] {
         assert_eq!(transpile(sql, source, DuckDB), expected);
     }
+}
+
+#[test]
+fn postgres_integer_generate_series_to_datafusion() {
+    use DialectType::{DataFusion, PostgreSQL, Redshift};
+    for (sql, expected) in [
+        (
+            "SELECT * FROM generate_series(1, 3)",
+            "SELECT * FROM generate_series(1, 3) AS generate_series(generate_series)",
+        ),
+        (
+            "SELECT g FROM generate_series(1, 5, 2) g",
+            "SELECT g FROM generate_series(1, 5, 2) AS g(g)",
+        ),
+        (
+            "SELECT * FROM generate_series(1, 3) AS g(v)",
+            "SELECT * FROM generate_series(1, 3) AS g(v)",
+        ),
+        (
+            "SELECT generate_series(1, 3)",
+            "SELECT unnest(generate_series(1, 3)) AS generate_series",
+        ),
+        (
+            "SELECT generate_series(5, 1, -2) AS v",
+            "SELECT unnest(generate_series(5, 1, -2)) AS v",
+        ),
+        (
+            "SELECT x, generate_series(1, x * 2) AS v FROM t",
+            "SELECT x, unnest(generate_series(1, x * 2)) AS v FROM t",
+        ),
+    ] {
+        assert_eq!(transpile(sql, PostgreSQL, DataFusion), expected);
+        assert_eq!(transpile(sql, Redshift, DataFusion), expected);
+    }
+    // Other series keep DataFusion's native function, not the unsupported SEQUENCE.
+    for sql in [
+        "SELECT generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL '1 day') AS v",
+        "SELECT generate_series(1, 2), generate_series(3, 5)",
+        "SELECT generate_series(1, 2), generate_series(1.5, 3.5)",
+        "SELECT generate_series(1, 3) + 1 AS v",
+        "SELECT * FROM generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL '1 day') AS g(v)",
+    ] {
+        let out = transpile(sql, PostgreSQL, DataFusion);
+        assert!(
+            out.contains("generate_series(") && !out.contains("sequence(") && !out.contains("unnest("),
+            "{out}"
+        );
+    }
+    assert_eq!(
+        transpile(
+            "SELECT * FROM generate_series(1, 3) g",
+            PostgreSQL,
+            PostgreSQL
+        ),
+        "SELECT * FROM GENERATE_SERIES(1, 3) AS g"
+    );
 }
 
 #[test]

@@ -92,6 +92,13 @@ pub(super) fn normalize(
         expr
     };
     let expr = statements::normalize_root(expr, &context);
+    let expr = if target == DialectType::DataFusion
+        && matches!(source, DialectType::PostgreSQL | DialectType::Redshift)
+    {
+        transform_recursive(expr, &collections::datafusion_integer_series)?
+    } else {
+        expr
+    };
 
     let expr = transform_recursive(expr, &|mut e| {
         if target == DialectType::DuckDB
@@ -2212,9 +2219,9 @@ pub(super) fn normalize(
                             "TIMESTAMP_TRUNC" if f.args.len() >= 2
                                 && matches!(source, DialectType::Generic) => Action::Temporal(temporal::Action::TimestampTruncConvert),
                             "UNIFORM" if matches!(target, DialectType::Snowflake) => Action::Scalar(scalar::Action::GenericFunctionNormalize),
-                            // GENERATE_SERIES -> SEQUENCE/UNNEST/EXPLODE for target dialects.
-                            // DataFusion supports GENERATE_SERIES natively, so leave
-                            // it as-is (don't rename to the unsupported `sequence`).
+                            // GENERATE_SERIES -> SEQUENCE/UNNEST/EXPLODE for target dialects
+                            // DataFusion has GENERATE_SERIES natively: keep the calls the
+                            // integer-series pass did not translate (not the unsupported SEQUENCE).
                             "GENERATE_SERIES" if matches!(source, DialectType::PostgreSQL | DialectType::Redshift)
                                 && !matches!(target, DialectType::PostgreSQL | DialectType::Redshift | DialectType::TSQL | DialectType::Fabric | DialectType::DataFusion) => Action::Collections(collections::Action::GenerateSeriesConvert),
                             // GENERATE_SERIES with interval normalization for PG target
@@ -2398,17 +2405,6 @@ pub(super) fn normalize(
                             | DialectType::Teradata => Action::None,
                             _ => Action::Scalar(scalar::Action::GenericFunctionNormalize),
                         }
-                    } else if tn.safe.is_some()
-                        && tn.format.is_none()
-                        && tn.precision.is_none()
-                        && tn.scale.is_none()
-                        && !matches!(target, DialectType::Snowflake)
-                    {
-                        // TRY_TO_NUMBER(x) single-arg: only Snowflake has the safe form,
-                        // so lower it like the non-safe form for every other target. The
-                        // scalar rewrite emits TRY_CAST(x AS DECIMAL(38,0)) for a Snowflake
-                        // source and TRY_CAST(x AS DOUBLE) otherwise.
-                        Action::Scalar(scalar::Action::GenericFunctionNormalize)
                     } else {
                         Action::None
                     }

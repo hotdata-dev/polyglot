@@ -370,6 +370,146 @@ fn test_snowflake_try_to_number_numeric_args_are_precision_and_scale() {
     assert!(to_number.safe.is_some());
 }
 
+/// Snowflake TO_NUMBER / TO_DECIMAL / TO_NUMERIC return NUMBER(38, 0) by default, so
+/// TO_NUMBER('3.5') is 4, not 3.5. DuckDB and DataFusion get one DECIMAL cast (the
+/// argument appears once); the TRY_ forms get TRY_CAST.
+///
+/// Checked on DuckDB 1.5.5 and DataFusion 55.2: '3.5' -> 4, '-2.5' -> -3,
+/// TO_NUMBER('12.345', 10, 2) -> 12.35, a 38-digit string stays exact, a 39-digit
+/// string errors (TRY_: NULL), and invalid text errors (TRY_: NULL).
+/// Known limits: DataFusion rejects exponent strings such as '1e2' (DuckDB gives 100),
+/// and Snowflake's 'E' (= 0) fails on both.
+#[test]
+fn test_snowflake_to_number_lowers_to_decimal_cast() {
+    let cases = [
+        (
+            "SELECT TO_NUMBER('3.5')",
+            "SELECT CAST('3.5' AS DECIMAL(38, 0))",
+        ),
+        (
+            "SELECT TO_DECIMAL(c) FROM t",
+            "SELECT CAST(c AS DECIMAL(38, 0)) FROM t",
+        ),
+        (
+            "SELECT TO_NUMERIC('3.5', 10)",
+            "SELECT CAST('3.5' AS DECIMAL(10, 0))",
+        ),
+        (
+            "SELECT TO_NUMBER('12.345', 10, 2)",
+            "SELECT CAST('12.345' AS DECIMAL(10, 2))",
+        ),
+        (
+            "SELECT TRY_TO_NUMBER('x')",
+            "SELECT TRY_CAST('x' AS DECIMAL(38, 0))",
+        ),
+        (
+            "SELECT TRY_TO_DECIMAL(c, 18, 0) FROM t",
+            "SELECT TRY_CAST(c AS DECIMAL(18, 0)) FROM t",
+        ),
+        (
+            "SELECT TO_NUMBER(TO_NUMBER('3.5'))",
+            "SELECT CAST(CAST('3.5' AS DECIMAL(38, 0)) AS DECIMAL(38, 0))",
+        ),
+        (
+            "SELECT TO_NUMBER(TRY_TO_NUMBER('x'), 10, 2)",
+            "SELECT CAST(TRY_CAST('x' AS DECIMAL(38, 0)) AS DECIMAL(10, 2))",
+        ),
+        // Format-model overloads are left alone.
+        (
+            "SELECT TO_NUMBER('12.3', '99.9')",
+            "SELECT TO_NUMBER('12.3', '99.9')",
+        ),
+    ];
+    for target in [DialectType::DuckDB, DialectType::DataFusion] {
+        for (sql, expected) in cases {
+            let result = transpile(sql, DialectType::Snowflake, target).unwrap();
+            assert_eq!(result[0], expected, "{sql} -> {target:?}");
+        }
+    }
+
+    // Snowflake round trip is unchanged.
+    for sql in [
+        "SELECT TO_NUMBER('3.5')",
+        "SELECT TRY_TO_NUMBER('x', 10, 2)",
+        "SELECT TO_NUMBER('12.3', '99.9')",
+    ] {
+        assert_eq!(parse_and_generate(sql), sql);
+    }
+}
+
+/// Only DuckDB and DataFusion change; other targets and non-Snowflake sources keep
+/// their existing output.
+#[test]
+fn test_snowflake_to_number_other_targets_unchanged() {
+    for (source, target, sql, expected) in [
+        (
+            DialectType::Snowflake,
+            DialectType::PostgreSQL,
+            "SELECT TRY_TO_NUMBER('x')",
+            "SELECT TRY_TO_NUMBER('x')",
+        ),
+        (
+            DialectType::Snowflake,
+            DialectType::SQLite,
+            "SELECT TO_NUMBER('3.5')",
+            "SELECT CAST('3.5' AS REAL)",
+        ),
+        (
+            DialectType::Snowflake,
+            DialectType::TSQL,
+            "SELECT TRY_TO_NUMBER('x')",
+            "SELECT TRY_CAST('x' AS NUMERIC(38, 0))",
+        ),
+        (
+            DialectType::Oracle,
+            DialectType::DuckDB,
+            "SELECT TO_NUMBER('3.5')",
+            "SELECT CAST('3.5' AS DOUBLE)",
+        ),
+        (
+            DialectType::PostgreSQL,
+            DialectType::DataFusion,
+            "SELECT TO_NUMBER('3.5')",
+            "SELECT CAST('3.5' AS DOUBLE)",
+        ),
+        // Nested calls and format-model arguments outside the Snowflake ->
+        // DuckDB/DataFusion rewrite keep upstream's output.
+        (
+            DialectType::Snowflake,
+            DialectType::SQLite,
+            "SELECT TO_NUMBER(TO_NUMBER('3.5'))",
+            "SELECT CAST(TO_NUMBER('3.5') AS REAL)",
+        ),
+        (
+            DialectType::Snowflake,
+            DialectType::Snowflake,
+            "SELECT TO_NUMBER(NVL(x,'0'),'99.9')",
+            "SELECT TO_NUMBER(NVL(x, '0'), '99.9')",
+        ),
+        (
+            DialectType::Oracle,
+            DialectType::DuckDB,
+            "SELECT TO_NUMBER(TO_CHAR(123,'999'),'999')",
+            "SELECT TO_NUMBER(TO_CHAR(123, '999'), '999')",
+        ),
+        (
+            DialectType::PostgreSQL,
+            DialectType::DuckDB,
+            "SELECT TO_NUMBER(TO_CHAR(123,'999'),'999')",
+            "SELECT TO_NUMBER(TO_CHAR(123, '999'), '999')",
+        ),
+        (
+            DialectType::Snowflake,
+            DialectType::BigQuery,
+            "SELECT TO_NUMBER(TRY_TO_NUMBER('x'))",
+            "SELECT CAST(TRY_TO_NUMBER('x') AS FLOAT64)",
+        ),
+    ] {
+        let result = transpile(sql, source, target).unwrap();
+        assert_eq!(result[0], expected, "{sql}: {source:?} -> {target:?}");
+    }
+}
+
 // =====================================================================
 // Category 1: TIMESTAMP_TZ(N) precision casts
 // =====================================================================
@@ -811,90 +951,5 @@ fn test_snowflake_put_long_path_stage_uuid() {
         result.is_ok(),
         "PUT with long path + @stage/UUID failed: {:?}",
         result.err()
-    );
-}
-
-/// TO_NUMBER's default type is Snowflake's NUMBER(38,0), so TO_NUMBER('3.5')
-/// is 4. A Snowflake source lowers to DECIMAL(38,0) on every target; Oracle and
-/// Teradata TO_NUMBER keep the fraction and stay on the DOUBLE lowering.
-#[test]
-fn snowflake_to_number_rounds_to_decimal_38_0_on_every_target() {
-    let sf_df = transpile(
-        "SELECT TO_NUMBER('3.5') AS v",
-        DialectType::Snowflake,
-        DialectType::DataFusion,
-    )
-    .unwrap()
-    .join(";\n");
-    assert!(
-        sf_df.contains("DECIMAL(38, 0)") || sf_df.contains("DECIMAL(38,0)"),
-        "snowflake->datafusion should cast to DECIMAL(38,0), got: {sf_df}"
-    );
-
-    // The same Snowflake source semantics hold for other targets.
-    for target in [DialectType::DuckDB, DialectType::PostgreSQL] {
-        let out = transpile(
-            "SELECT TO_NUMBER('3.5') AS v",
-            DialectType::Snowflake,
-            target,
-        )
-        .unwrap()
-        .join(";\n");
-        assert!(
-            out.contains("DECIMAL(38, 0)") || out.contains("DECIMAL(38,0)"),
-            "snowflake->{target:?} should cast to DECIMAL(38,0), got: {out}"
-        );
-    }
-
-    // Non-Snowflake source -> DataFusion keeps DOUBLE (no NUMBER(38,0) rounding).
-    let oracle_df = transpile(
-        "SELECT TO_NUMBER('3.5') AS v",
-        DialectType::Oracle,
-        DialectType::DataFusion,
-    )
-    .unwrap()
-    .join(";\n");
-    assert!(
-        oracle_df.to_uppercase().contains("DOUBLE"),
-        "oracle->datafusion should keep DOUBLE, got: {oracle_df}"
-    );
-}
-
-/// The safe variant TRY_TO_NUMBER(x) exists only in Snowflake, so passing it
-/// through to any other target is a runtime error there. It lowers to
-/// TRY_CAST(x AS DECIMAL(38,0)) for a Snowflake source (matching NUMBER(38,0))
-/// and TRY_CAST(x AS DOUBLE) otherwise; a Snowflake target keeps it. Regression
-/// guard: the ToNumber dispatch previously normalized only the non-safe form.
-#[test]
-fn try_to_number_lowers_to_try_cast_outside_snowflake() {
-    let sf_df = transpile(
-        "SELECT TRY_TO_NUMBER('x') AS v",
-        DialectType::Snowflake,
-        DialectType::DataFusion,
-    )
-    .unwrap()
-    .join(";\n");
-    let up = sf_df.to_uppercase();
-    assert!(
-        up.contains("TRY_CAST")
-            && (up.contains("DECIMAL(38, 0)") || up.contains("DECIMAL(38,0)")),
-        "snowflake->datafusion TRY_TO_NUMBER should be TRY_CAST(... AS DECIMAL(38,0)), got: {sf_df}"
-    );
-    assert!(
-        !up.contains("TRY_TO_NUMBER"),
-        "TRY_TO_NUMBER must not survive into DataFusion output, got: {sf_df}"
-    );
-
-    // Snowflake target keeps the native safe function.
-    let sf_sf = transpile(
-        "SELECT TRY_TO_NUMBER('x') AS v",
-        DialectType::Snowflake,
-        DialectType::Snowflake,
-    )
-    .unwrap()
-    .join(";\n");
-    assert!(
-        sf_sf.to_uppercase().contains("TRY_TO_NUMBER"),
-        "snowflake->snowflake should keep TRY_TO_NUMBER, got: {sf_sf}"
     );
 }
