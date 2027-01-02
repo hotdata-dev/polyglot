@@ -1047,6 +1047,13 @@ impl Parser {
                     self.config.dialect,
                     Some(crate::dialects::DialectType::ClickHouse)
                 ) {
+                    // A parsed statement that leaves tokens behind is an error, as
+                    // in the other dialects: skipping them would drop a FROM, a
+                    // condition or a LIMIT without a word. Only a statement kept
+                    // as an opaque command takes the fallback.
+                    if !matches!(stmt, Expression::Command(_)) {
+                        return Err(self.parse_error("Invalid expression / Unexpected token"));
+                    }
                     // ClickHouse fallback: consume unconsumed tokens until semicolon/EOF.
                     // This matches Python sqlglot's _parse_as_command behavior for
                     // ClickHouse-specific syntax that we don't fully parse yet.
@@ -36859,8 +36866,9 @@ impl Parser {
             ));
         }
 
-        // DATE literal: DATE '2024-01-15' or DATE function: DATE(expr)
-        if self.check(TokenType::Date) {
+        // DATE literal: DATE '2024-01-15' or DATE function: DATE(expr).
+        // `date.x` is a column of a table named `date` (handled below).
+        if self.check(TokenType::Date) && !self.check_next(TokenType::Dot) {
             let token = self.advance()?;
             let original_text = token.text.to_string();
             if self.check(TokenType::String) {
@@ -37643,6 +37651,7 @@ impl Parser {
         // These keywords can be table/column names when used with dot notation
         if (self.check(TokenType::Case)
             || self.check(TokenType::Top)
+            || self.check(TokenType::Date)
             || (self.config.dialect == Some(crate::dialects::DialectType::ClickHouse)
                 && self.check(TokenType::Lateral)))
             && self.check_next(TokenType::Dot)
@@ -69546,6 +69555,78 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clickhouse_query_with_unparsed_tokens_is_an_error() {
+        use crate::dialects::DialectType;
+        // A query that leaves tokens behind fails, as in the other dialects.
+        for sql in [
+            "SELECT x 5 FROM t",
+            "SELECT x FROM t WHERE a = 1 2",
+            "SELECT a FROM t ORDER BY a 7 LIMIT 3",
+            "SELECT x FROM t WHERE a = 1 ) AND b = 2",
+            "(SELECT 1) 2",
+            "SELECT 1 UNION ALL SELECT 2 3",
+            "WITH c AS (SELECT 1 AS x) SELECT x FROM c 4",
+        ] {
+            let err = crate::parse_one(sql, DialectType::ClickHouse)
+                .expect_err(sql)
+                .to_string();
+            assert!(err.contains("Unexpected token"), "{sql}: {err}");
+        }
+        // Trailing SETTINGS and FORMAT are still read, and a statement ends at `;`.
+        for sql in [
+            "SELECT x FROM t SETTINGS max_threads = 1",
+            "SELECT x FROM t FORMAT JSON",
+            "SELECT x FROM t SETTINGS max_threads = 1 FORMAT JSON",
+            "SELECT x FROM t;",
+        ] {
+            crate::parse_one(sql, DialectType::ClickHouse).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        // So does a statement that writes: a dropped condition would change more rows.
+        for sql in [
+            "DELETE FROM t WHERE x = 1 ) AND y = 2",
+            "UPDATE t SET a = 1 WHERE x = 1 2",
+            "INSERT INTO t SELECT a FROM s WHERE x = 1 2",
+            "TRUNCATE TABLE t extra",
+            "DROP TABLE t extra",
+        ] {
+            let err = crate::parse_one(sql, DialectType::ClickHouse)
+                .expect_err(sql)
+                .to_string();
+            assert!(err.contains("Unexpected token"), "{sql}: {err}");
+        }
+        // A statement kept as an opaque command still takes the fallback.
+        for sql in [
+            "SYSTEM FLUSH LOGS",
+            "SYSTEM RELOAD DICTIONARY d ON CLUSTER c",
+        ] {
+            let ast = crate::parse_one(sql, DialectType::ClickHouse)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(matches!(ast, Expression::Command(_)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn date_as_a_table_name_qualifies_a_column() {
+        use crate::dialects::DialectType;
+        for dialect in [
+            DialectType::ClickHouse,
+            DialectType::PostgreSQL,
+            DialectType::DuckDB,
+        ] {
+            let ast = crate::parse_one(
+                "SELECT date.x, date.* FROM orders AS date WHERE date.y = DATE '2024-01-01'",
+                dialect,
+            )
+            .unwrap_or_else(|e| panic!("{dialect:?}: {e}"));
+            let json = serde_json::to_string(&ast).unwrap();
+            assert!(
+                json.contains("\"orders\""),
+                "{dialect:?}: FROM was lost: {json}"
+            );
+        }
+    }
 
     #[test]
     fn test_identifier_and_column_source_spans() {
